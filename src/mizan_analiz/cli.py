@@ -1,0 +1,126 @@
+"""CLI giriş noktası."""
+
+from __future__ import annotations
+
+import argparse
+from decimal import Decimal
+from pathlib import Path
+
+from rich import box
+from rich.console import Console
+from rich.table import Table
+
+from mizan_analiz import __version__
+from mizan_analiz.brief import build_llm_brief, write_llm_brief
+from mizan_analiz.excel import write_analysis_excel
+from mizan_analiz.financials import compute_financials
+from mizan_analiz.reader import read_mizan
+from mizan_analiz.ymm import run_ymm_checks
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="mizan-analiz",
+        description=(
+            "TDHP mizanından YMM analitik kusur taraması, Kümülatif Bilanço/Gelir Tablosu/TTK 376, "
+            "Aylık 6-7 analizi ve token-dostu LLM YMM brifingi üretir."
+        ),
+    )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    parser.add_argument("input_file", type=Path, help="Mizan dosyası (.xlsx, .xls veya .csv).")
+    parser.add_argument(
+        "--mode",
+        choices=("auto", "hepsi", "ymm", "kumulatif", "aylik"),
+        default="auto",
+        help="Çalışma modu (varsayılan: auto — tam mizanda hepsi, 6-7 mizanda ymm+aylik).",
+    )
+    parser.add_argument(
+        "-o",
+        "--output",
+        type=Path,
+        default=None,
+        help="Çıktı Excel dosya yolu (varsayılan: <input_stem>_Analiz.xlsx).",
+    )
+    parser.add_argument(
+        "--kasa-esik",
+        type=Decimal,
+        default=Decimal("50000.00"),
+        help="Kasa (100) adat uyarı eşiği TL (varsayılan: 50000.00).",
+    )
+    parser.add_argument(
+        "--no-brief",
+        action="store_true",
+        help="Token-dostu LLM YMM Markdown brifing dosyasını üretme.",
+    )
+    return parser
+
+
+def _resolve_modes(mode: str, has_balance_sheet: bool) -> set[str]:
+    if mode == "hepsi":
+        return {"ymm", "kumulatif", "aylik"}
+    if mode == "auto":
+        return {"ymm", "kumulatif", "aylik"} if has_balance_sheet else {"ymm", "aylik"}
+    return {mode}
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _build_parser().parse_args(argv)
+    console = Console()
+
+    input_path = args.input_file.resolve()
+    if not input_path.is_file():
+        console.print(f"[red]Dosya bulunamadı: {input_path}[/red]")
+        return 1
+
+    mizan = read_mizan(input_path)
+    modes = _resolve_modes(args.mode, mizan.has_balance_sheet)
+    console.print(
+        f"[cyan]Algılanan format:[/cyan] {mizan.detected_mode} | "
+        f"Yaprak hesap: {len(mizan.leaf_rows)} | Modlar: {', '.join(sorted(modes))}"
+    )
+
+    findings = run_ymm_checks(mizan, kasa_esik=args.kasa_esik) if "ymm" in modes else []
+    fin = compute_financials(mizan)
+
+    output_xlsx = (
+        args.output.resolve()
+        if args.output is not None
+        else input_path.with_name(f"{input_path.stem}_Analiz.xlsx")
+    )
+    write_analysis_excel(findings, fin, modes, output_xlsx)
+
+    if not args.no_brief:
+        brief_path = output_xlsx.with_name(f"{input_path.stem}_LLM_YMM_Ozet.md")
+        write_llm_brief(build_llm_brief(input_path.name, findings, fin, modes), brief_path)
+        console.print(f"[bold cyan]✓ LLM YMM Özeti:[/bold cyan] {brief_path}")
+
+    if "ymm" in modes:
+        tbl = Table(title=f"YMM Analitik Bulgular ({len(findings)})", box=box.SIMPLE_HEAVY)
+        tbl.add_column("Seviye", justify="center")
+        tbl.add_column("Kategori")
+        tbl.add_column("Hesap")
+        tbl.add_column("Açıklama")
+        tbl.add_column("Tutar", justify="right")
+        for f in findings[:25]:
+            color = "red" if f.seviye == "KRITIK" else ("yellow" if f.seviye == "UYARI" else "cyan")
+            tbl.add_row(
+                f"[{color}]{f.seviye}[/{color}]",
+                f.kategori,
+                f.hesap_kodu,
+                f.aciklama,
+                f"{f.tutar:,.2f}",
+            )
+        console.print(tbl)
+
+    if "kumulatif" in modes and fin.ttk376 is not None:
+        console.print(
+            f"[bold]TTK 376:[/bold] {fin.ttk376.durum} | "
+            f"Aktif-Pasif Farkı: {fin.bilanco_fark:,.2f} TL"
+        )
+
+    console.print(f"[bold green]✓ Excel Çıktısı:[/bold green] {output_xlsx}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

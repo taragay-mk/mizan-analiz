@@ -1,0 +1,40 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "mizan-analiz"
+version = "1.0.0"
+description = "Türk Vergi Mevzuatı ve TDHP uyumlu mizan analitik denetim (YMM), Bilanço, Gelir Tablosu, TTK 376, Aylık 6-7 Analiz Excel ve token-dostu LLM YMM özet üreticisi."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+authors = [{ name = "Ahmetcan Tekince" }]
+keywords = ["mizan", "ymm", "bilanco", "gelir-tablosu", "ttk376", "luca", "accounting"]
+dependencies = [
+    "openpyxl>=3.1.0",
+    "pandas>=2.0.0",
+    "rich>=13.0.0",
+]
+
+[project.scripts]
+mizan-analiz = "mizan_analiz.cli:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0.0",
+    "ruff>=0.7.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/mizan_analiz"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
