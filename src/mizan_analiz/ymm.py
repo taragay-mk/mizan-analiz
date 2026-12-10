@@ -269,7 +269,7 @@ def run_ymm_checks(
                     "UYARI",
                     "Yansıtma Farkı",
                     f"{gider}/{yans}",
-                    f"{gider} ({g_top:,.2f}) ile {yans} ({y_top:,.2f}) yansıtması denk değil (GT: {gt})",
+                    f"{gider} ({g_top:,.2f}) != {yans} ({y_top:,.2f}) yansıtma farkı (GT: {gt})",
                     fark,
                 )
             )
