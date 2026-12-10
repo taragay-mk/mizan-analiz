@@ -87,7 +87,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.output is not None
         else input_path.with_name(f"{input_path.stem}_Analiz.xlsx")
     )
-    write_analysis_excel(findings, fin, modes, output_xlsx)
+    write_analysis_excel(
+        findings, fin, modes, output_xlsx, mizan=mizan, title_prefix=input_path.stem
+    )
 
     if not args.no_brief:
         brief_path = output_xlsx.with_name(f"{input_path.stem}_LLM_YMM_Ozet.md")

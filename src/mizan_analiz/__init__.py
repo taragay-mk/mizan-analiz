@@ -1,3 +1,3 @@
-"""TDHP mizan analitik denetim, mali tablo ve LLM YMM özet aracı."""
+"""Türk Vergi Mevzuatı & TDHP uyumlu mizan analitik denetim ve finansal raporlama."""
 
-__version__ = "1.0.0"
+__version__ = "2.0.0"

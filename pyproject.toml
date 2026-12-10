@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "mizan-analiz"
-version = "1.0.0"
+version = "2.0.0"
 description = "Türk Vergi Mevzuatı ve TDHP uyumlu mizan analitik denetim (YMM), Bilanço, Gelir Tablosu, TTK 376, Aylık 6-7 Analiz Excel ve token-dostu LLM YMM özet üreticisi."
 readme = "README.md"
 license = { text = "MIT" }
