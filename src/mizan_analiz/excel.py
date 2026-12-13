@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+from decimal import Decimal
 from pathlib import Path
 
 from openpyxl import Workbook
@@ -41,11 +43,12 @@ def _autofit(ws: Worksheet, min_width: int = 12, max_width: int = 58) -> None:
             if val is None:
                 continue
             if isinstance(val, str) and val.startswith("="):
-                length = 16
+                quoted = re.findall(r'"([^"]*)"', val)
+                length = max([16, *(len(s) for s in quoted)])
             elif isinstance(val, float):
                 length = len(f"{val:,.2f}")
             else:
-                length = len(str(val))
+                length = max((len(line) for line in str(val).splitlines()), default=0)
             if length > max_len:
                 max_len = length
         ws.column_dimensions[col[0].column_letter].width = min(
@@ -65,9 +68,10 @@ def _style_header_row(ws: Worksheet, row_idx: int) -> None:
 def _build_gelir_tablosu(
     wb: Workbook, fin: FinancialReport, title_prefix: str
 ) -> tuple[dict[str, str], dict[str, str]]:
-    """A-J hiyerarşik Gelir Tablosu üretir; her 3 haneli 6xx hesabının hücre adresini döner."""
+    """A-J hiyerarşik Gelir Tablosu üretir; 6xx ve açık 7xx hücre adreslerini döner."""
     ws = wb.create_sheet("GELİR TABLOSU")
-    ws["A1"] = f"{title_prefix} — GELİR TABLOSU"
+    suffix = " (Yansıtılmamış 7'li Dahil)" if fin.proforma_gt_accounts else ""
+    ws["A1"] = f"{title_prefix} — GELİR TABLOSU{suffix}"
     ws["A1"].font = TITLE_FONT
     ws.append([])
     ws.append(
@@ -75,9 +79,13 @@ def _build_gelir_tablosu(
     )
     _style_header_row(ws, 3)
 
-    by_sec: dict[str, list] = {k: [] for k in ("A", "B", "D", "E", "F", "G", "H", "I", "J")}
+    by_sec: dict[str, list[tuple[str, str, float]]] = {
+        k: [] for k in ("A", "B", "D", "E", "F", "G", "H", "I", "J")
+    }
     for acc in fin.gt_accounts:
-        by_sec[classify_gt_section(acc.kod)].append(acc)
+        by_sec[classify_gt_section(acc.kod)].append((acc.kod, acc.ad, float(acc.gt_net)))
+    for p in fin.proforma_gt_accounts:
+        by_sec[p.section].append((p.kod, p.ad, float(p.gt_net)))
 
     cell_map: dict[str, str] = {}
     summary_cells: dict[str, str] = {}
@@ -86,10 +94,10 @@ def _build_gelir_tablosu(
         hdr_row = ws.max_row + 1
         ws.append([sec_code, sec_title, None, None, None])
         start_row = hdr_row + 1
-        for acc in by_sec[sec_code]:
+        for kod, ad, tutar in by_sec[sec_code]:
             r = ws.max_row + 1
-            ws.append([acc.kod, acc.ad, float(acc.gt_net), None, None])
-            cell_map[acc.kod] = f"'GELİR TABLOSU'!C{r}"
+            ws.append([kod, ad, tutar, None, None])
+            cell_map[kod] = f"'GELİR TABLOSU'!C{r}"
         end_row = ws.max_row
         ws.cell(hdr_row, 4).value = (
             f"=SUM(C{start_row}:C{end_row})" if end_row >= start_row else 0.0
@@ -157,11 +165,20 @@ def _build_gelir_tablosu(
 
 
 def _build_bilanco(
-    wb: Workbook, fin: FinancialReport, gt_net_cell: str, title_prefix: str
+    wb: Workbook,
+    fin: FinancialReport,
+    gt_net_cell: str,
+    title_prefix: str,
+    *,
+    mizan: MizanData | None = None,
 ) -> dict[str, str]:
     """Çift taraflı (Aktif / Pasif) dinamik Bilanço üretir; grup toplam hücrelerini döner."""
     ws = wb.create_sheet("BİLANÇO")
-    ws["A1"] = f"{title_prefix} — AYRINTILI BİLANÇO"
+    if mizan is not None and mizan.is_period_movement:
+        rng = f" ({mizan.tarih_araligi} — Devir Hariç)" if mizan.tarih_araligi else " (Devir Hariç)"
+        ws["A1"] = f"{title_prefix} — DÖNEM HAREKETLERİ BİLANÇOSU{rng}"
+    else:
+        ws["A1"] = f"{title_prefix} — AYRINTILI BİLANÇO"
     ws["A1"].font = TITLE_FONT
     ws.append([])
     ws.append(
@@ -275,11 +292,12 @@ def _build_bilanco(
     chk_r = tot_r + 1
     ws.cell(chk_r, 2, "BİLANÇO DENGE KONTROLÜ (AKTİF - PASİF)").font = BOLD_FONT
     ws.cell(chk_r, 4, f"=ROUND(D{tot_r}-I{tot_r},2)").number_format = MONEY_FMT
-    ws.cell(
+    chk_cell = ws.cell(
         chk_r,
         7,
         f'=IF(ROUND(D{tot_r}-I{tot_r},2)=0,"0,00 TL — AKTİF = PASİF TAM MUTABIK","FARK VAR")',
-    ).font = GREEN_FONT
+    )
+    chk_cell.font = GREEN_FONT if abs(fin.bilanco_fark) < Decimal("0.01") else RED_FONT
 
     ws.freeze_panes = "A4"
     _autofit(ws)
@@ -391,7 +409,8 @@ def _build_gt_mutabakat(
     _style_header_row(ws, 3)
 
     start_r = 4
-    for acc in fin.gt_accounts:
+    gt_rows = list(fin.gt_accounts) + list(fin.proforma_gt_accounts)
+    for acc in gt_rows:
         r = ws.max_row + 1
         gt_ref = gt_cell_map[acc.kod]
         ws.append(
@@ -416,10 +435,16 @@ def _build_gt_mutabakat(
 
     end_r = ws.max_row
     tot_r = end_r + 1
+    tot_kod = "6+7*" if fin.proforma_gt_accounts else "6"
+    tot_ad = (
+        "GELİR TABLOSU HESAPLARI TOPLAMI (Yansıtılmamış 7'li Dahil)"
+        if fin.proforma_gt_accounts
+        else "6 NO'LU GELİR TABLOSU HESAPLARI TOPLAMI"
+    )
     ws.append(
         [
-            "6",
-            "6 NO'LU GELİR TABLOSU HESAPLARI TOPLAMI",
+            tot_kod,
+            tot_ad,
             f"=SUM(C{start_r}:C{end_r})" if end_r >= start_r else 0.0,
             f"=SUM(D{start_r}:D{end_r})" if end_r >= start_r else 0.0,
             f"=D{tot_r}-C{tot_r}",
@@ -533,6 +558,8 @@ def _build_executive_summary(
     gt_cells: dict[str, str],
     bs_cells: dict[str, str] | None,
     title_prefix: str,
+    *,
+    mizan: MizanData | None = None,
 ) -> None:
     ws = wb.create_sheet("YÖNETİCİ ÖZETİ & RASYOLAR", 0)
     ws["A1"] = f"{title_prefix} — YÖNETİCİ ÖZETİ, TTK 376 & RASYOLAR"
@@ -569,6 +596,27 @@ def _build_executive_summary(
             "Gelir Tablosu",
             "Net Sonuç",
             MONEY_FMT,
+        ),
+        (
+            "Brüt Kâr Marjı",
+            f"=IF({gt_cells['net_satislar']}=0,0,{gt_cells['brut_kar']}/{gt_cells['net_satislar']})",
+            "Kârlılık",
+            "Brüt Kâr / Net Satışlar",
+            PCT_FMT,
+        ),
+        (
+            "Faaliyet Kâr Marjı",
+            f"=IF({gt_cells['net_satislar']}=0,0,{gt_cells['faaliyet_kari']}/{gt_cells['net_satislar']})",
+            "Kârlılık",
+            "Faaliyet Kârı / Net Satışlar",
+            PCT_FMT,
+        ),
+        (
+            "Net Kâr Marjı",
+            f"=IF({gt_cells['net_satislar']}=0,0,{gt_cells['donem_net']}/{gt_cells['net_satislar']})",
+            "Kârlılık",
+            "Net Kâr / Net Satışlar",
+            PCT_FMT,
         ),
     ]
     if bs_cells is not None:
@@ -609,6 +657,27 @@ def _build_executive_summary(
                 "> %30,0",
                 "Sermaye Yeterliliği",
                 PCT_FMT,
+            )
+        )
+    if fin.proforma_gt_accounts:
+        summary_rows.append(
+            (
+                "Yansıtılmamış 7'li Maliyet/Gider",
+                float(fin.unreflected_7_net),
+                "Proforma GT Düzeltmesi",
+                "Açık 7'li hesaplar Gelir Tablosuna yansıtıldı",
+                MONEY_FMT,
+            )
+        )
+    if bs_cells is None or (mizan is not None and mizan.is_period_movement):
+        aralik = mizan.tarih_araligi if (mizan is not None and mizan.tarih_araligi) else "Aylık 6-8"
+        summary_rows.append(
+            (
+                "Analiz Kapsamı",
+                aralik,
+                "Aylık Gelir Tablosu (6–8)",
+                "Yalnızca 6–8 hesapları incelendi (Bilanço/TTK 376 hariç)",
+                "@",
             )
         )
     if fin.ttk376 is not None:
@@ -675,7 +744,7 @@ def write_analysis_excel(
         gt_cell_map, gt_summary = _build_gelir_tablosu(wb, fin, title_prefix)
 
     if "kumulatif" in modes:
-        bs_cells = _build_bilanco(wb, fin, gt_summary["donem_net"], title_prefix)
+        bs_cells = _build_bilanco(wb, fin, gt_summary["donem_net"], title_prefix, mizan=mizan)
 
     if mizan is not None and ("kumulatif" in modes or "aylik" in modes):
         _build_sik_mizan(wb, mizan, title_prefix)
@@ -687,7 +756,7 @@ def write_analysis_excel(
         _build_bilanco_mutabakat(wb, fin, bs_cells, title_prefix)
 
     if "kumulatif" in modes or "aylik" in modes:
-        _build_executive_summary(wb, fin, gt_summary, bs_cells, title_prefix)
+        _build_executive_summary(wb, fin, gt_summary, bs_cells, title_prefix, mizan=mizan)
 
     if "ymm" in modes:
         ws = wb.create_sheet("YMM Bulgular")
@@ -696,27 +765,47 @@ def write_analysis_excel(
         for f in findings:
             r = ws.max_row + 1
             ws.append([f.seviye, f.kategori, f.hesap_kodu, f.aciklama, float(f.tutar)])
+            line_count = max(len(f.hesap_kodu.splitlines()), len(f.aciklama.splitlines()), 1)
+            if line_count > 1:
+                ws.row_dimensions[r].height = line_count * 15
             for c in range(1, 6):
                 cell = ws.cell(r, c)
                 cell.border = BORDER
                 cell.font = BODY_FONT
-                if c == 5:
+                if c in (3, 4):
+                    cell.alignment = Alignment(wrap_text=True, vertical="top")
+                elif c == 5:
                     cell.number_format = MONEY_FMT
-                    cell.alignment = Alignment(horizontal="right")
+                    cell.alignment = Alignment(horizontal="right", vertical="top")
+                else:
+                    cell.alignment = Alignment(vertical="top")
         ws.freeze_panes = "A2"
         ws.auto_filter.ref = ws.dimensions
         _autofit(ws)
 
     if "aylik" in modes and fin.maliyet_dagilimi:
         ws_m = wb.create_sheet("7li Maliyet Dağılımı")
-        ws_m.append(["Maliyet Grubu", "Net Tutar (TL)"])
+        ws_m.append(["Maliyet Grubu", "Hesap Adı", "Net Tutar (TL)"])
         _style_header_row(ws_m, 1)
         for grp, tutar in fin.maliyet_dagilimi:
             r = ws_m.max_row + 1
-            ws_m.append([grp, float(tutar)])
-            ws_m.cell(r, 1).border = BORDER
-            ws_m.cell(r, 2).border = BORDER
-            ws_m.cell(r, 2).number_format = MONEY_FMT
+            ad = fin.accounts_3[grp].ad if grp in fin.accounts_3 else f"Hesap {grp}"
+            ws_m.append([grp, ad, float(tutar)])
+            for c in range(1, 4):
+                cell = ws_m.cell(r, c)
+                cell.border = BORDER
+                cell.font = BODY_FONT
+            ws_m.cell(r, 3).number_format = MONEY_FMT
+            ws_m.cell(r, 3).alignment = Alignment(horizontal="right")
+        tot_m = ws_m.max_row + 1
+        ws_m.append(["TOPLAM", "7'li Maliyet Hesapları Toplamı", f"=SUM(C2:C{tot_m - 1})"])
+        for c in range(1, 4):
+            cell = ws_m.cell(tot_m, c)
+            cell.fill = SUB_FILL
+            cell.font = BOLD_FONT
+            cell.border = BORDER
+        ws_m.cell(tot_m, 3).number_format = MONEY_FMT
+        ws_m.cell(tot_m, 3).alignment = Alignment(horizontal="right")
         ws_m.freeze_panes = "A2"
         _autofit(ws_m)
 

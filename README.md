@@ -10,8 +10,8 @@ Luca MMP veya standart TDHP mizan dosyalarını (`.xlsx`, `.xls`, `.csv`) tamame
    - Kasa (`100`) ve Ortaklar Cari (`131/331`) adat/risk uyarıları
    - 7/A yansıtma mutabakatı (`740-741-622`, `770-771-632`, `780-781-660/661`)
 2. **Kümülatif Mali Tablolar (`kumulatif`):** Resmi Bilanço (ara dönem 6'lı net kâr/zararı dahil Aktif=Pasif), Gelir Tablosu ve **TTK 376** sermaye kaybı / borca batıklık analizi.
-3. **Aylık 6-7 Analizi (`aylik`):** Sadece 6 ve 7 no'lu hesapları içeren aylık mizanlarda Gelir Tablosu, maliyet merkezi dağılımı ve KKEG (`689/950`) özeti.
-4. **Token-Dostu LLM YMM Özeti (`*_LLM_YMM_Ozet.md`):** Ham mizanı LLM'e yüklemek yerine yalnızca KPI'ları, TTK 376 durumunu ve tespit edilen analitik kusurları içeren kısa bir Markdown brifingi üretir; böylece LLM sadece YMM yorumu için çok düşük token maliyetiyle kullanılır.
+3. **Aylık 6–8 Analizi (`aylik`):** `--mode aylik` ile veya mizan başlığından aylık olduğu otomatik algılandığında (mizan `1–8` olsa dahi) yalnızca `6–8` arası hesapları inceler; Gelir Tablosu, GT mutabakatı, 7'li maliyet dağılımı ve Gelir Tablosu odaklı YMM bulgularını üretir (Bilanço/TTK 376 çalıştırılmaz).
+4. **Çıktı Adlandırma & LLM YMM Özeti:** `-o` verilmediğinde çıktı dosya adları kaynak dosya adı yerine mizan başlığından alınan Türkçe karaktersiz dönem ve şirket adıyla oluşturulur (aylık/MTD: `ABB_YYYYMM_Sirket_Adi_Analiz.xlsx`, kümülatif/YTD: `YBB_YYYYMM_Sirket_Adi_Analiz.xlsx`). Ayrıca ham mizanı LLM'e yüklemek yerine yalnızca KPI'ları, TTK 376 durumunu ve analitik bulguları içeren kısa bir Markdown brifingi (`*_LLM_YMM_Ozet.md`) üretir.
 
 ---
 
@@ -35,7 +35,7 @@ uv tool install git+https://github.com/taragay-mk/mizan-analiz.git
 ## Kullanım
 
 ```bash
-# Otomatik mod (tam mizan ise: YMM -> Kümülatif -> Aylık; sadece 6-7 ise: YMM -> Aylık)
+# Otomatik mod (kümülatif tam mizanda: hepsi; aylık başlıkta veya 6-8 mizanda: aylık)
 mizan-analiz mizan_2026Q3.xlsx
 
 # Sadece YMM analitik kusur taraması + LLM brifingi
@@ -44,8 +44,8 @@ mizan-analiz mizan_2026Q3.xlsx --mode ymm
 # Sadece Kümülatif (Bilanço + Gelir Tablosu + TTK 376)
 mizan-analiz mizan_2026Q3.xlsx --mode kumulatif
 
-# Sadece Aylık 6-7 Analizi
-mizan-analiz aylik_6_7_mizan.xlsx --mode aylik
+# Aylık 6-8 (Gelir Tablosu) Analizi (1-8 tam mizan verilse bile yalnızca 6-8 incelenir)
+mizan-analiz aylik_mizan.xlsx --mode aylik
 
 # Özel kasa adat uyarı eşiği ve çıktı yolu
 mizan-analiz mizan.xlsx --kasa-esik 100000 --output ./Rapor_2026Q3.xlsx

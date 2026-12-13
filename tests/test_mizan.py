@@ -56,7 +56,7 @@ def test_cli_generates_full_corporate_excel_and_reconciliation(tmp_path: Path) -
     rc = main([str(xlsx), "--output", str(out)])
     assert rc == 0
     assert out.is_file()
-    brief = tmp_path / "mizan_LLM_YMM_Ozet.md"
+    brief = tmp_path / "YBB_mizan_LLM_YMM_Ozet.md"
     assert brief.is_file()
 
     wb = load_workbook(out)
@@ -89,3 +89,237 @@ def test_monthly_mode_includes_gt_and_cost_reconciliation(tmp_path: Path) -> Non
     assert "GELİR TABLOSU" in wb.sheetnames
     assert "MİZAN - GT MUTABAKAT" in wb.sheetnames
     assert "YÖNETİCİ ÖZETİ & RASYOLAR" in wb.sheetnames
+
+
+def test_alphanumeric_subcodes_luca_headers_and_turkish_entity_norm(tmp_path: Path) -> None:
+    xlsx = tmp_path / "luca_alnum.xlsx"
+    rows = [
+        ["MİZAN", None, None, None, None, None, None],
+        ["ÖRNEK A.Ş.", None, None, None, None, None, None],
+        ["Dönem :", "01/01/2026-31/12/2026", None, None, None, None, None],
+        ["Tarih Aralığı :", "01/01/2026-31/10/2026", None, None, None, None, None],
+        [None, None, None, None, None, None, None],
+        ["HESAP KODU", "HESAP ADI", " ", "BORÇ", "ALACAK", "BORÇ BAKİYESİ", "ALACAK BAKİYESİ"],
+        ["120", "ALICILAR", None, 25000, 5000, 20000, None],
+        ["120.01", "YURTİÇİ", None, 5000, 0, 5000, None],
+        [
+            "120.01.0001",
+            "ALFA LOJİSTİK SANAYİ VE TİCARET LİMİTED ŞİRKETİ",
+            "TL",
+            5000,
+            0,
+            5000,
+            None,
+        ],
+        ["120.01BETAUSD", "BETA DIŞ TİCARET USD", "USD", 10000, 5000, 5000, None],
+        ["120.1111111111", "GAMA TARIM", None, 10000, 0, 10000, None],
+        ["120.1111111111.TRY", "Gama TRY", "TL", 4000, 0, 4000, None],
+        ["120.1111111111.USD", "Gama USD", "USD", 6000, 0, 6000, None],
+        ["320", "SATICILAR", None, 0, 2000, None, 2000],
+        ["320.01.0001", "ALFA LOJİSTİK SAN. TİC. LTD. ŞTİ.", "TL", 0, 2000, None, 2000],
+        ["500", "SERMAYE", None, 0, 18000, None, 18000],
+        ["500.01", "SERMAYE", "TL", 0, 18000, None, 18000],
+    ]
+    pd.DataFrame(rows).to_excel(xlsx, index=False, header=False)
+
+    mizan = read_mizan(xlsx)
+    assert mizan.is_period_movement is False
+    leaf_codes = {r.kod for r in mizan.leaf_rows}
+    assert "120.01BETAUSD" in leaf_codes
+    assert "120.1111111111.TRY" in leaf_codes
+    assert "120.1111111111.USD" in leaf_codes
+    assert "120.1111111111" not in leaf_codes
+    assert "120.01" not in leaf_codes
+
+    fin = compute_financials(mizan)
+    assert fin.donen_varliklar == Decimal("20000.00")
+    assert fin.bilanco_fark == Decimal("0.00")
+    assert fin.ttk376 is not None
+
+    findings = run_ymm_checks(mizan)
+    assert not any(f.kategori in ("Mizan Dengesi", "Bakiye Dengesi") for f in findings)
+    mahsup = [f for f in findings if f.kategori == "Karşılıklı Mahsup Adayı"]
+    assert len(mahsup) == 1
+    assert "ALFA LOJİSTİK" in mahsup[0].aciklama
+
+
+def test_period_movement_mizan_with_unclosed_7xx_balances(tmp_path: Path) -> None:
+    xlsx = tmp_path / "aylik_hareket.xlsx"
+    out_auto = tmp_path / "aylik_auto.xlsx"
+    out_explicit = tmp_path / "aylik_explicit.xlsx"
+    rows = [
+        ["AYLIK MİZAN", None, None, None, None, None, None],
+        ["ÖRNEK LOJİSTİK A.Ş.", None, None, None, None, None, None],
+        ["Dönem :", "01/01/2026-31/12/2026", None, None, None, None, None],
+        ["Tarih Aralığı :", "01/11/2026-30/11/2026", None, None, None, None, None],
+        [None, None, None, None, None, None, None],
+        ["HESAP KODU", "HESAP ADI", " ", "BORÇ", "ALACAK", "BORÇ BAKİYESİ", "ALACAK BAKİYESİ"],
+        ["102.01", "Banka TL", "TL", 1000, 3000, None, 2000],
+        ["120.01", "Alıcı", "TL", 10000, 0, 10000, None],
+        ["320.01", "Satıcı", "TL", 0, 2000, None, 2000],
+        ["600.01", "Yurtiçi Satışlar", "TL", 0, 15000, None, 15000],
+        ["740.01", "Hizmet Üretim Maliyeti", "TL", 8000, 0, 8000, None],
+        ["770.01", "Genel Yönetim Gideri", "TL", 1000, 0, 1000, None],
+        ["800.01", "Yönetim İzleme", "TL", 500, 500, None, None],
+    ]
+    pd.DataFrame(rows).to_excel(xlsx, index=False, header=False)
+
+    mizan = read_mizan(xlsx)
+    assert mizan.is_period_movement is True
+    assert mizan.tarih_araligi == "01/11/2026-30/11/2026"
+
+    # Otomatik mod aylık başlığı görünce Bilanço/TTK 376 üretmez, yalnızca 6-8 inceler
+    assert main([str(xlsx), "--output", str(out_auto), "--no-brief"]) == 0
+    # --mode aylik da 1-8 tam mizanda aynı 6-8 analizini yapar
+    assert main([str(xlsx), "--mode", "aylik", "--output", str(out_explicit), "--no-brief"]) == 0
+
+    for out_path in (out_auto, out_explicit):
+        wb = load_workbook(out_path)
+        assert "GELİR TABLOSU" in wb.sheetnames
+        assert "MİZAN - GT MUTABAKAT" in wb.sheetnames
+        assert "7li Maliyet Dağılımı" in wb.sheetnames
+        assert "YMM Bulgular" in wb.sheetnames
+        assert "BİLANÇO" not in wb.sheetnames
+        assert "BİLANÇO MUTABAKAT" not in wb.sheetnames
+
+        sik_codes = [
+            wb["ŞIK MİZAN"].cell(r, 2).value for r in range(4, wb["ŞIK MİZAN"].max_row + 1)
+        ]
+        assert sik_codes == ["600.01", "740.01", "770.01", "800.01"]
+
+        ymm_codes = [
+            wb["YMM Bulgular"].cell(r, 3).value for r in range(2, wb["YMM Bulgular"].max_row + 1)
+        ]
+        assert "102.01" not in ymm_codes
+        assert "740/741" in ymm_codes
+        assert "770/771" in ymm_codes
+
+
+def test_explicit_aylik_mode_on_cumulative_1_to_8_mizan(tmp_path: Path) -> None:
+    xlsx = tmp_path / "kumulatif_1_8.xlsx"
+    out = tmp_path / "kumulatif_aylik.xlsx"
+    _write_sample_mizan(xlsx)
+
+    assert main([str(xlsx), "--mode", "aylik", "--output", str(out), "--no-brief"]) == 0
+    wb = load_workbook(out)
+    assert "BİLANÇO" not in wb.sheetnames
+    assert "BİLANÇO MUTABAKAT" not in wb.sheetnames
+    sik_codes = [wb["ŞIK MİZAN"].cell(r, 2).value for r in range(4, wb["ŞIK MİZAN"].max_row + 1)]
+    assert all(str(c).startswith(("6", "7", "8")) for c in sik_codes)
+    ymm_cats = [
+        wb["YMM Bulgular"].cell(r, 2).value for r in range(2, wb["YMM Bulgular"].max_row + 1)
+    ]
+    assert "Kasa Adat Riski" not in ymm_cats
+    assert "Karşılıklı Mahsup Adayı" not in ymm_cats
+
+
+def test_default_output_prefixes_for_monthly_and_ytd(tmp_path: Path) -> None:
+    aylik_xlsx = tmp_path / "rastgele_dosya_1.xlsx"
+    ytd_xlsx = tmp_path / "rastgele_dosya_2.xlsx"
+
+    aylik_rows = [
+        ["MİZAN", " ", " ", " ", " ", " ", " "],
+        ["ÖRNEK LOJİSTİK A.Ş.", " ", " ", " ", " ", " ", " "],
+        ["Dönem :", "01/01/2026-31/12/2026", " ", " ", " ", " ", " "],
+        ["Tarih Aralığı :", "01/11/2026-30/11/2026", " ", " ", " ", " ", " "],
+        [None, None, None, None, None, None, None],
+        ["HESAP KODU", "HESAP ADI", " ", "BORÇ", "ALACAK", "BORÇ BAKİYESİ", "ALACAK BAKİYESİ"],
+        ["600.01", "Satışlar", "TL", 0, 10000, None, 10000],
+        ["740.01", "Maliyet", "TL", 4000, 0, 4000, None],
+    ]
+    ytd_rows = [
+        ["MİZAN", None, None, None, None, None, None],
+        ["DENEME TAŞIMACILIK LTD. ŞTİ.", None, None, None, None, None, None],
+        ["Dönem :", "01/01/2026-31/12/2026", None, None, None, None, None],
+        ["Tarih Aralığı :", "01/01/2026-31/10/2026", None, None, None, None, None],
+        [None, None, None, None, None, None, None],
+        ["HESAP KODU", "HESAP ADI", " ", "BORÇ", "ALACAK", "BORÇ BAKİYESİ", "ALACAK BAKİYESİ"],
+        ["100.01", "Kasa", "TL", 6000, 0, 6000, None],
+        ["500.01", "Sermaye", "TL", 0, 6000, None, 6000],
+    ]
+    pd.DataFrame(aylik_rows).to_excel(aylik_xlsx, index=False, header=False)
+    pd.DataFrame(ytd_rows).to_excel(ytd_xlsx, index=False, header=False)
+
+    assert main([str(aylik_xlsx)]) == 0
+    assert (tmp_path / "ABB_202611_ORNEK_LOJISTIK_A_S_Analiz.xlsx").is_file()
+    assert (tmp_path / "ABB_202611_ORNEK_LOJISTIK_A_S_LLM_YMM_Ozet.md").is_file()
+
+    assert main([str(ytd_xlsx)]) == 0
+    assert (tmp_path / "YBB_202610_DENEME_TASIMACILIK_LTD_STI_Analiz.xlsx").is_file()
+    assert (tmp_path / "YBB_202610_DENEME_TASIMACILIK_LTD_STI_LLM_YMM_Ozet.md").is_file()
+
+
+def test_currency_aware_virman_and_mahsup_detection(tmp_path: Path) -> None:
+    xlsx = tmp_path / "doviz_cari.xlsx"
+    rows = [
+        ["MİZAN", " ", " ", " ", " ", " ", " "],
+        ["TEST A.Ş.", " ", " ", " ", " ", " ", " "],
+        ["Dönem :", "01/01/2026-31/12/2026", " ", " ", " ", " ", " "],
+        ["Tarih Aralığı :", "01/01/2026-31/10/2026", " ", " ", " ", " ", " "],
+        [None, None, None, None, None, None, None],
+        ["HESAP KODU", "HESAP ADI", " ", "BORÇ", "ALACAK", "BORÇ BAKİYESİ", "ALACAK BAKİYESİ"],
+        # ALFA: 1 TL + 1 USD -> virman uyarısı olmamalı
+        ["120.01.0001", "ALFA LOJİSTİK A.Ş.", "TL", 1000, 0, 1000, None],
+        ["120.02.0001", "ALFA LOJİSTİK A.Ş.", "USD", 2000, 0, 2000, None],
+        # ZETA: col3 ikisinde de 'TL' tanımlı -> sistem kur tanımı esas olduğu için uyarı vermeli
+        ["120.4444444444.TRY", "Zeta Tarım TRY", "TL", 12000, 0, 12000, None],
+        ["120.4444444444.USD", "Zeta Tarım USD", "TL", 5500, 0, 5500, None],
+        # BETA: 2 USD hesap -> aynı döviz olduğu için uyarı vermeli
+        ["120.01.0002", "BETA NAKLİYAT LTD. ŞTİ.", "USD", 3000, 0, 3000, None],
+        ["120.02.0002", "BETA NAKLİYAT LTD. ŞTİ.", "USD", 4000, 0, 4000, None],
+        # GAMA: 2 TRY hesap (120 + 320) -> aynı döviz olduğu için mahsup uyarısı vermeli
+        ["120.01.0003", "GAMA LOJİSTİK A.Ş.", "TL", 500, 0, 500, None],
+        ["320.01.0003", "GAMA LOJİSTİK A.Ş.", "TRY", 0, 700, None, 700],
+        ["500.01", "SERMAYE", "TL", 0, 27300, None, 27300],
+    ]
+    pd.DataFrame(rows).to_excel(xlsx, index=False, header=False)
+
+    mizan = read_mizan(xlsx)
+    findings = run_ymm_checks(mizan)
+    multi = [
+        f for f in findings if f.kategori in ("Çoklu Hesap Virman Adayı", "Karşılıklı Mahsup Adayı")
+    ]
+    descs = " | ".join(f.aciklama for f in multi)
+    assert "ALFA" not in descs
+    assert any("Zeta" in f.aciklama and "[TRY]" in f.aciklama for f in multi)
+    assert any("BETA" in f.aciklama and "[USD]" in f.aciklama for f in multi)
+    assert any("GAMA" in f.aciklama and "[TRY]" in f.aciklama for f in multi)
+
+
+def test_entity_matching_136_vkn_case_insensitive_and_per_account_balances(tmp_path: Path) -> None:
+    xlsx = tmp_path / "cari_detay.xlsx"
+    rows = [
+        ["MİZAN", " ", " ", " ", " ", " ", " "],
+        ["TEST A.Ş.", " ", " ", " ", " ", " ", " "],
+        ["Dönem :", "01/01/2026-31/12/2026", " ", " ", " ", " ", " "],
+        ["Tarih Aralığı :", "01/01/2026-31/10/2026", " ", " ", " ", " ", " "],
+        [None, None, None, None, None, None, None],
+        ["HESAP KODU", "HESAP ADI", " ", "BORÇ", "ALACAK", "BORÇ BAKİYESİ", "ALACAK BAKİYESİ"],
+        # 120 sıfır bakiyeli, 320 açık -> 120 uyarıya girmemeli
+        ["120.2222222222", "DELTA LOJİSTİK ANONİM ŞİRKETİ", "TL", 1000, 1000, None, None],
+        ["320.2222222222", "DELTA LOJİSTİK ANONİM ŞİRKETİ", "TL", 0, 382000, None, 382000],
+        # Delta Lojistik A.Ş. (136 açık + 320 açık -> case-insensitive + 136 eşleşmeli)
+        ["136.90.0001", "Delta Lojistik A.Ş.", "TL", 50000, 0, 50000, None],
+        # VKN eşleşmesi: NAKLİYE vs NAK. kısaltma farkına rağmen eşleşmeli
+        ["120.3333333333", "EPSİLON LİMAN HİZMETLERİ NAKLİYE LTD. ŞTİ.", "TL", 700, 0, 700, None],
+        ["320.3333333333", "EPSİLON LİMAN HİZMETLERİ NAK. LTD. ŞTİ.", "TL", 0, 200, None, 200],
+        ["500.01", "SERMAYE", "TL", 331500, 0, 331500, None],
+    ]
+    pd.DataFrame(rows).to_excel(xlsx, index=False, header=False)
+
+    mizan = read_mizan(xlsx)
+    findings = run_ymm_checks(mizan)
+    multi = [
+        f for f in findings if f.kategori in ("Çoklu Hesap Virman Adayı", "Karşılıklı Mahsup Adayı")
+    ]
+
+    delta = [f for f in multi if "Delta" in f.aciklama or "DELTA" in f.aciklama]
+    assert len(delta) == 1
+    assert "120.2222222222" not in delta[0].hesap_kodu
+    assert "136.90.0001: 50,000.00 (B)" in delta[0].aciklama
+    assert "320.2222222222: 382,000.00 (A)" in delta[0].aciklama
+
+    eps = [f for f in multi if "EPSİLON" in f.aciklama]
+    assert len(eps) == 1
+    assert "120.3333333333: 700.00 (B)" in eps[0].aciklama
+    assert "320.3333333333: 200.00 (A)" in eps[0].aciklama

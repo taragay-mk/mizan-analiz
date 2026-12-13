@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -12,7 +13,18 @@ import pandas as pd
 
 ZERO = Decimal("0.00")
 TWO_PLACES = Decimal("0.01")
-CODE_RE = re.compile(r"^\d{3}(?:[.\-\s]\d+)*$")
+CODE_RE = re.compile(r"^\d{3}(?:[.\-/][A-Za-z0-9çğıöşüÇĞİÖŞÜ_]+)*$")
+DATE_RE = re.compile(r"(\d{2})[./](\d{2})[./](\d{4})")
+DATE_RANGE_RE = re.compile(r"(\d{2}[./]\d{2}[./]\d{4})\s*-\s*(\d{2}[./]\d{2}[./]\d{4})")
+TR_ASCII_MAP = str.maketrans("çğıöşüÇĞİÖŞÜ", "cgiosuCGIOSU")
+METADATA_SKIP_TITLES = {
+    "mizan",
+    "aylik mizan",
+    "aylık mizan",
+    "genel mizan",
+    "kebir mizan",
+    "muavin",
+}
 
 COL_ALIASES: dict[str, tuple[str, ...]] = {
     "kod": ("hesap kodu", "hesap no", "kod", "account", "account_code"),
@@ -24,6 +36,16 @@ COL_ALIASES: dict[str, tuple[str, ...]] = {
         "alacak bakiye",
         "alacak bakiyesi",
         "credit_bal",
+    ),
+    "doviz": (
+        "döviz",
+        "doviz",
+        "döviz cinsi",
+        "doviz cinsi",
+        "para birimi",
+        "pb",
+        "currency",
+        "ccy",
     ),
 }
 
@@ -37,6 +59,7 @@ class MizanRow:
     borc_bakiye: Decimal
     alacak_bakiye: Decimal
     is_leaf: bool = True
+    doviz: str = ""
 
     @property
     def ana_hesap(self) -> str:
@@ -58,10 +81,20 @@ class MizanData:
     leaf_rows: list[MizanRow]
     has_balance_sheet: bool
     detected_mode: str
+    donem: str = ""
+    tarih_araligi: str = ""
+    is_period_movement: bool = False
+    period_yyyymm: str = ""
+    company_name: str = ""
+
+
+def tr_lower(val: str) -> str:
+    """Türkçe İ/I dönüşümünde birleştirici nokta (\u0307) oluşmasını önler."""
+    return val.replace("İ", "i").lower().replace("\u0307", "")
 
 
 def _norm(val: Any) -> str:
-    return re.sub(r"\s+", " ", str(val or "").strip().lower())
+    return re.sub(r"\s+", " ", tr_lower(str(val or "").strip()))
 
 
 def parse_decimal(value: Any) -> Decimal:
@@ -87,6 +120,19 @@ def parse_decimal(value: Any) -> Decimal:
         return ZERO
 
 
+def _parse_currency(val: Any) -> str:
+    if val is None or (isinstance(val, float) and pd.isna(val)):
+        return ""
+    text = str(val).strip().upper()
+    if not text or text in ("NAN", "-"):
+        return ""
+    if text in ("TL", "TRY"):
+        return "TRY"
+    if text.isalpha() and len(text) <= 5:
+        return text
+    return ""
+
+
 def _detect_cols(columns: list[Any]) -> dict[str, Any]:
     found: dict[str, Any] = {}
     for col in columns:
@@ -94,6 +140,15 @@ def _detect_cols(columns: list[Any]) -> dict[str, Any]:
         for canonical, aliases in COL_ALIASES.items():
             if canonical not in found and norm in aliases:
                 found[canonical] = col
+    if "doviz" not in found and "ad" in found and "borc" in found:
+        col_list = list(columns)
+        ad_idx = col_list.index(found["ad"])
+        borc_idx = col_list.index(found["borc"])
+        if borc_idx - ad_idx == 2:
+            mid_col = col_list[ad_idx + 1]
+            mid_norm = _norm(mid_col)
+            if not mid_norm or mid_norm.startswith("unnamed:"):
+                found["doviz"] = mid_col
     return found
 
 
@@ -108,22 +163,143 @@ def _read_raw(path: Path) -> pd.DataFrame:
     return pd.read_excel(path, dtype=object)
 
 
-def _locate_table(df_raw: pd.DataFrame) -> tuple[pd.DataFrame, dict[str, Any], str]:
+def sanitize_ascii(text: str) -> str:
+    """Türkçe karakterleri ASCII'ye çevirir ve dosya adı için güvenli hale getirir."""
+    ascii_text = text.translate(TR_ASCII_MAP).replace("\u0307", "")
+    normalized = unicodedata.normalize("NFKD", ascii_text).encode("ascii", "ignore").decode("ascii")
+    return re.sub(r"[^A-Za-z0-9]+", "_", normalized).strip("_")
+
+
+def _to_yyyymm(date_str: str) -> str:
+    m = DATE_RE.search(date_str)
+    return f"{m.group(3)}{m.group(2)}" if m else ""
+
+
+def _is_company_candidate(text: str) -> bool:
+    normed = _norm(text)
+    if not normed or normed in METADATA_SKIP_TITLES:
+        return False
+    if normed.startswith(("dönem", "donem", "tarih", "sayfa", "para birimi", "döviz", "doviz")):
+        return False
+    if DATE_RANGE_RE.search(text) or DATE_RE.search(text):
+        return False
+    return not re.fullmatch(r"[\d.,\s]+", text)
+
+
+def _extract_metadata(df_raw: pd.DataFrame, header_idx: int) -> tuple[str, str, bool, str, str]:
+    donem = ""
+    tarih_araligi = ""
+    fallback_date = ""
+    company_name = ""
+    title_aylik = False
+
+    col_cells = [
+        str(c).strip()
+        for c in df_raw.columns
+        if c is not None
+        and not str(c).startswith("Unnamed:")
+        and not re.fullmatch(r"\s*(\.\d+)?", str(c))
+    ]
+    col_line = " ".join(c for c in col_cells if c)
+    candidate_lines: list[str] = [col_line] if col_line else []
+    for idx in range(header_idx):
+        cells = [
+            str(v or "").strip()
+            for v in df_raw.iloc[idx].values
+            if v is not None and not re.fullmatch(r"\s*(\.\d+)?", str(v))
+        ]
+        joined = " ".join(c for c in cells if c and c.lower() != "nan")
+        if joined:
+            candidate_lines.append(joined)
+
+    for joined in candidate_lines:
+        normed = _norm(joined)
+        if "aylık" in normed or "aylik" in normed:
+            title_aylik = True
+        m = DATE_RANGE_RE.search(joined)
+        if not m:
+            if not fallback_date:
+                fallback_date = _to_yyyymm(joined)
+            if not company_name and _is_company_candidate(joined):
+                company_name = joined
+            continue
+        rng = f"{m.group(1)}-{m.group(2)}"
+        if "dönem" in normed or "donem" in normed:
+            donem = rng
+        elif "tarih" in normed:
+            tarih_araligi = rng
+        elif not fallback_date:
+            fallback_date = _to_yyyymm(m.group(2))
+
+    is_period_movement = title_aylik
+    if donem and tarih_araligi:
+        d_start = DATE_RANGE_RE.search(donem)
+        t_start = DATE_RANGE_RE.search(tarih_araligi)
+        if d_start and t_start and d_start.group(1) != t_start.group(1):
+            is_period_movement = True
+    elif tarih_araligi:
+        t_start = DATE_RANGE_RE.search(tarih_araligi)
+        if t_start and not t_start.group(1).startswith(("01/01/", "01.01.")):
+            is_period_movement = True
+
+    period_yyyymm = ""
+    if tarih_araligi:
+        m_end = DATE_RANGE_RE.search(tarih_araligi)
+        if m_end:
+            period_yyyymm = _to_yyyymm(m_end.group(2))
+    elif donem:
+        m_end = DATE_RANGE_RE.search(donem)
+        if m_end:
+            period_yyyymm = _to_yyyymm(m_end.group(2))
+    if not period_yyyymm:
+        period_yyyymm = fallback_date
+
+    return donem, tarih_araligi, is_period_movement, period_yyyymm, company_name
+
+
+def _locate_table(
+    df_raw: pd.DataFrame,
+) -> tuple[pd.DataFrame, dict[str, Any], str, str, str, bool, str, str]:
     direct = _detect_cols(list(df_raw.columns))
     if {"kod", "borc", "alacak"}.issubset(direct):
         mode = "Standart Luca" if "Hesap Kodu" in df_raw.columns else "Esnek Mizan"
-        return df_raw, direct, mode
+        return df_raw, direct, mode, "", "", False, "", ""
 
     for idx in range(min(15, len(df_raw))):
         vals = list(df_raw.iloc[idx].values)
         found = _detect_cols(vals)
         if {"kod", "borc", "alacak"}.issubset(found):
+            donem, tarih_araligi, is_period, yyyymm, company_name = _extract_metadata(df_raw, idx)
             sub = df_raw.iloc[idx + 1 :].copy()
             sub.columns = vals
-            return sub.reset_index(drop=True), found, "Luca Başlık Tespiti"
+            return (
+                sub.reset_index(drop=True),
+                found,
+                "Luca Başlık Tespiti",
+                donem,
+                tarih_araligi,
+                is_period,
+                yyyymm,
+                company_name,
+            )
 
     raise ValueError(
         f"Mizan sütunları (Hesap Kodu, Borç, Alacak) bulunamadı. Mevcut: {list(df_raw.columns)}"
+    )
+
+
+def filter_income_accounts(mizan: MizanData) -> MizanData:
+    """Mizanı yalnızca 6-8 arası (Gelir Tablosu, Maliyet, Serbest) hesaplara daraltır."""
+    return MizanData(
+        rows=[r for r in mizan.rows if r.sinif in ("6", "7", "8")],
+        leaf_rows=[r for r in mizan.leaf_rows if r.sinif in ("6", "7", "8")],
+        has_balance_sheet=False,
+        detected_mode=mizan.detected_mode,
+        donem=mizan.donem,
+        tarih_araligi=mizan.tarih_araligi,
+        is_period_movement=mizan.is_period_movement,
+        period_yyyymm=mizan.period_yyyymm,
+        company_name=mizan.company_name,
     )
 
 
@@ -131,16 +307,8 @@ def _mark_leaves(raw_rows: list[MizanRow]) -> list[MizanRow]:
     codes = [r.kod for r in raw_rows]
     result: list[MizanRow] = []
     for r in raw_rows:
-        prefix_dot = f"{r.kod}."
-        prefix_dash = f"{r.kod}-"
-        prefix_space = f"{r.kod} "
-        has_child = any(
-            c != r.kod
-            and (
-                c.startswith(prefix_dot) or c.startswith(prefix_dash) or c.startswith(prefix_space)
-            )
-            for c in codes
-        )
+        prefixes = (f"{r.kod}.", f"{r.kod}-", f"{r.kod}/", f"{r.kod} ")
+        has_child = any(c != r.kod and c.startswith(prefixes) for c in codes)
         result.append(
             MizanRow(
                 kod=r.kod,
@@ -150,6 +318,7 @@ def _mark_leaves(raw_rows: list[MizanRow]) -> list[MizanRow]:
                 borc_bakiye=r.borc_bakiye,
                 alacak_bakiye=r.alacak_bakiye,
                 is_leaf=not has_child,
+                doviz=r.doviz,
             )
         )
     return result
@@ -157,7 +326,16 @@ def _mark_leaves(raw_rows: list[MizanRow]) -> list[MizanRow]:
 
 def read_mizan(path: Path) -> MizanData:
     df_raw = _read_raw(path)
-    df, cols, detected_mode = _locate_table(df_raw)
+    (
+        df,
+        cols,
+        detected_mode,
+        donem,
+        tarih_araligi,
+        is_period_movement,
+        period_yyyymm,
+        company_name,
+    ) = _locate_table(df_raw)
 
     parsed: list[MizanRow] = []
     for _, row in df.iterrows():
@@ -171,6 +349,7 @@ def read_mizan(path: Path) -> MizanData:
         ad = str(row[cols["ad"]] or "").strip() if "ad" in cols else ""
         if ad.lower() == "nan":
             ad = ""
+        doviz = _parse_currency(row[cols["doviz"]]) if "doviz" in cols else ""
         borc = parse_decimal(row[cols["borc"]])
         alacak = parse_decimal(row[cols["alacak"]])
 
@@ -182,11 +361,19 @@ def read_mizan(path: Path) -> MizanData:
             bb = diff if diff > ZERO else ZERO
             ab = abs(diff) if diff < ZERO else ZERO
 
-        parsed.append(MizanRow(code, ad, borc, alacak, bb, ab))
+        parsed.append(MizanRow(code, ad, borc, alacak, bb, ab, doviz=doviz))
 
     rows = _mark_leaves(parsed)
     leaves = [r for r in rows if r.is_leaf]
     has_bs = any(r.sinif in ("1", "2", "3", "4", "5") for r in leaves)
     return MizanData(
-        rows=rows, leaf_rows=leaves, has_balance_sheet=has_bs, detected_mode=detected_mode
+        rows=rows,
+        leaf_rows=leaves,
+        has_balance_sheet=has_bs,
+        detected_mode=detected_mode,
+        donem=donem,
+        tarih_araligi=tarih_araligi,
+        is_period_movement=is_period_movement,
+        period_yyyymm=period_yyyymm,
+        company_name=company_name,
     )

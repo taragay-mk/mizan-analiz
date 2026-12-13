@@ -7,7 +7,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from decimal import Decimal
 
-from mizan_analiz.reader import ZERO, MizanData, MizanRow
+from mizan_analiz.reader import ZERO, MizanData, MizanRow, tr_lower
 
 # Düzenleyici (-) hesaplar: normal karakterleri ana sınıfın tersidir.
 AKTIF_DUZENLEYICI = {
@@ -91,11 +91,63 @@ GELIR_ALACAK = {
     "671",
     "679",
 }
-CARI_GRUPLAR = {"120", "159", "196", "320", "335", "336", "340"}
+CARI_GRUPLAR = {
+    "120",
+    "131",
+    "136",
+    "159",
+    "196",
+    "231",
+    "236",
+    "320",
+    "331",
+    "335",
+    "336",
+    "340",
+    "431",
+    "436",
+}
+VKN_IN_CODE_RE = re.compile(r"(?:^|[.\-/A-Za-z])(\d{10,11})(?:$|[.\-/A-Za-z])")
 
-COMPANY_NOISE_RE = re.compile(
-    r"\b(a\.?s\.?|a\.?ş\.?|ltd\.?|şti\.?|sti\.?|san\.?|tic\.?|ve|inş\.?|ins\.?|loj\.?|tur\.?|hiz\.?)\b",
-    re.IGNORECASE,
+COMPANY_NOISE_TOKENS = {
+    "a",
+    "s",
+    "as",
+    "tas",
+    "ltd",
+    "sti",
+    "ltdsti",
+    "san",
+    "tic",
+    "ve",
+    "ins",
+    "loj",
+    "tur",
+    "hiz",
+    "limited",
+    "sirket",
+    "sirketi",
+    "anonim",
+    "sanayi",
+    "ticaret",
+    "tl",
+    "try",
+    "usd",
+    "eur",
+    "euro",
+    "gbp",
+    "chf",
+}
+
+YANSITMA_PAIRS: tuple[tuple[str, str, str], ...] = (
+    ("710", "711", "151/620"),
+    ("720", "721", "151/620"),
+    ("730", "731", "151/620"),
+    ("740", "741", "622"),
+    ("750", "751", "630"),
+    ("760", "761", "631"),
+    ("770", "771", "632"),
+    ("780", "781", "660"),
 )
 
 
@@ -109,51 +161,146 @@ class AuditFinding:
 
 
 def _norm_entity(name: str) -> str:
-    cleaned = COMPANY_NOISE_RE.sub(" ", name.lower())
-    cleaned = re.sub(r"[^a-zçğıöşü0-9 ]+", " ", cleaned)
-    return re.sub(r"\s+", " ", cleaned).strip()
+    folded = (
+        tr_lower(name)
+        .replace("ç", "c")
+        .replace("ğ", "g")
+        .replace("ı", "i")
+        .replace("ö", "o")
+        .replace("ş", "s")
+        .replace("ü", "u")
+    )
+    cleaned = re.sub(r"[^a-z0-9 ]+", " ", folded)
+    tokens = [t for t in cleaned.split() if t not in COMPANY_NOISE_TOKENS]
+    return " ".join(tokens)
+
+
+def _extract_vkn(kod: str) -> str:
+    m = VKN_IN_CODE_RE.search(kod)
+    return m.group(1) if m else ""
+
+
+def _group_cari_entities(rows: list[MizanRow]) -> list[tuple[str, list[MizanRow]]]:
+    """Aynı döviz cinsindeki cari hesapları normalize edilmiş ünvan ve VKN/TCKN ile gruplar."""
+    if not rows:
+        return []
+    parent = list(range(len(rows)))
+
+    def find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(a: int, b: int) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    by_name: dict[tuple[str, str], int] = {}
+    by_vkn: dict[tuple[str, str], int] = {}
+    for idx, r in enumerate(rows):
+        key = _norm_entity(r.ad)
+        if len(key) >= 4:
+            nk = (key, r.doviz)
+            if nk in by_name:
+                union(by_name[nk], idx)
+            else:
+                by_name[nk] = idx
+        vkn = _extract_vkn(r.kod)
+        if vkn:
+            vk = (vkn, r.doviz)
+            if vk in by_vkn:
+                union(by_vkn[vk], idx)
+            else:
+                by_vkn[vk] = idx
+
+    groups: dict[int, list[MizanRow]] = defaultdict(list)
+    for idx, r in enumerate(rows):
+        groups[find(idx)].append(r)
+
+    result: list[tuple[str, list[MizanRow]]] = []
+    for grp_rows in groups.values():
+        if len(grp_rows) >= 2:
+            result.append((grp_rows[0].ad, grp_rows))
+    result.sort(key=lambda item: (_norm_entity(item[0]), item[1][0].doviz))
+    return result
+
+
+def _format_row_balance(r: MizanRow) -> str:
+    if r.borc_bakiye > ZERO and r.alacak_bakiye > ZERO:
+        return f"{r.borc_bakiye:,.2f} (B) / {r.alacak_bakiye:,.2f} (A)"
+    if r.borc_bakiye > ZERO:
+        return f"{r.borc_bakiye:,.2f} (B)"
+    return f"{r.alacak_bakiye:,.2f} (A)"
 
 
 def run_ymm_checks(
-    mizan: MizanData, kasa_esik: Decimal = Decimal("50000.00")
+    mizan: MizanData,
+    kasa_esik: Decimal = Decimal("50000.00"),
+    *,
+    income_only: bool = False,
 ) -> list[AuditFinding]:
-    """Mizan üzerinde tüm deterministik YMM analitik kontrollerini çalıştırır."""
+    """Mizan üzerinde deterministik YMM analitik kontrollerini çalıştırır."""
     findings: list[AuditFinding] = []
     leaves = mizan.leaf_rows
 
-    # 1. Mizan Denge Kontrolü
-    top_borc = sum((r.borc for r in leaves), ZERO)
-    top_alacak = sum((r.alacak for r in leaves), ZERO)
-    if abs(top_borc - top_alacak) > Decimal("0.01"):
+    if income_only:
+        detay = f" ({mizan.tarih_araligi})" if mizan.tarih_araligi else ""
         findings.append(
             AuditFinding(
-                "KRITIK",
-                "Mizan Dengesi",
+                "BILGI",
+                "Aylık Kapsam",
                 "GENEL",
-                f"Borç ({top_borc:,.2f}) != Alacak ({top_alacak:,.2f})",
-                abs(top_borc - top_alacak),
+                f"Aylık analiz{detay}: yalnızca 6–8 Gelir Tablosu/maliyet hesapları incelendi",
+                ZERO,
+            )
+        )
+    elif mizan.is_period_movement:
+        findings.append(
+            AuditFinding(
+                "BILGI",
+                "Dönem Kapsamı",
+                "GENEL",
+                f"Aylık hareket mizanı ({mizan.tarih_araligi}); devir bakiyeleri hariçtir",
+                ZERO,
             )
         )
 
-    top_bb = sum((r.borc_bakiye for r in leaves), ZERO)
-    top_ab = sum((r.alacak_bakiye for r in leaves), ZERO)
-    if abs(top_bb - top_ab) > Decimal("0.01"):
-        findings.append(
-            AuditFinding(
-                "KRITIK",
-                "Bakiye Dengesi",
-                "GENEL",
-                f"Borç Bakiye ({top_bb:,.2f}) != Alacak Bakiye ({top_ab:,.2f})",
-                abs(top_bb - top_ab),
+    if not income_only:
+        # 1. Mizan Denge Kontrolü
+        top_borc = sum((r.borc for r in leaves), ZERO)
+        top_alacak = sum((r.alacak for r in leaves), ZERO)
+        if abs(top_borc - top_alacak) > Decimal("0.01"):
+            findings.append(
+                AuditFinding(
+                    "KRITIK",
+                    "Mizan Dengesi",
+                    "GENEL",
+                    f"Borç ({top_borc:,.2f}) != Alacak ({top_alacak:,.2f})",
+                    abs(top_borc - top_alacak),
+                )
             )
-        )
+
+        top_bb = sum((r.borc_bakiye for r in leaves), ZERO)
+        top_ab = sum((r.alacak_bakiye for r in leaves), ZERO)
+        if abs(top_bb - top_ab) > Decimal("0.01"):
+            findings.append(
+                AuditFinding(
+                    "KRITIK",
+                    "Bakiye Dengesi",
+                    "GENEL",
+                    f"Borç Bakiye ({top_bb:,.2f}) != Alacak Bakiye ({top_ab:,.2f})",
+                    abs(top_bb - top_ab),
+                )
+            )
 
     # 2. Ters Bakiye Kontrolü
     for r in leaves:
         if r.borc_bakiye == ZERO and r.alacak_bakiye == ZERO:
             continue
         ana = r.ana_hesap
-        if r.sinif in ("1", "2"):
+        if not income_only and r.sinif in ("1", "2"):
             if ana in AKTIF_DUZENLEYICI and r.borc_bakiye > ZERO:
                 findings.append(
                     AuditFinding(
@@ -165,16 +312,22 @@ def run_ymm_checks(
                     )
                 )
             elif ana not in AKTIF_DUZENLEYICI and r.alacak_bakiye > ZERO:
+                if mizan.is_period_movement and ana in ("100", "102"):
+                    seviye = "BILGI"
+                    not_ek = "Dönem içi net alacak hareketi — kümülatif bakiye kontrol edilmeli"
+                else:
+                    seviye = "KRITIK" if ana in ("100", "102") else "UYARI"
+                    not_ek = "Aktif hesap alacak bakiyeli"
                 findings.append(
                     AuditFinding(
-                        "KRITIK" if ana in ("100", "102") else "UYARI",
+                        seviye,
                         "Ters Bakiye",
                         r.kod,
-                        f"{r.ad} (Aktif hesap alacak bakiyeli)",
+                        f"{r.ad} ({not_ek})",
                         r.alacak_bakiye,
                     )
                 )
-        elif r.sinif in ("3", "4", "5"):
+        elif not income_only and r.sinif in ("3", "4", "5"):
             if ana in PASIF_DUZENLEYICI and r.alacak_bakiye > ZERO:
                 findings.append(
                     AuditFinding(
@@ -216,50 +369,60 @@ def run_ymm_checks(
                 )
             )
 
-    # 3. Aynı Kişi/Kuruluş Çoklu Bakiye / Mahsup Tespiti
-    by_entity: dict[str, list[MizanRow]] = defaultdict(list)
-    for r in leaves:
-        if r.ana_hesap in CARI_GRUPLAR and (r.borc_bakiye > ZERO or r.alacak_bakiye > ZERO):
-            key = _norm_entity(r.ad)
-            if len(key) >= 4:
-                by_entity[key].append(r)
-
-    for entity_key, rows in sorted(by_entity.items()):
-        if len(rows) < 2:
-            continue
-        has_borc = any(r.borc_bakiye > ZERO for r in rows)
-        has_alacak = any(r.alacak_bakiye > ZERO for r in rows)
-        kodlar = ", ".join(r.kod for r in rows)
-        toplam = sum((r.borc_bakiye + r.alacak_bakiye for r in rows), ZERO)
-        tur = "Karşılıklı Mahsup Adayı" if (has_borc and has_alacak) else "Çoklu Hesap Virman Adayı"
-        findings.append(
-            AuditFinding("UYARI", tur, kodlar, f"Aynı kişi/kuruluş ({entity_key.upper()})", toplam)
-        )
-
-    # 4. Kasa ve Ortaklar Cari Riski
-    kasa_bakiye = sum((r.borc_bakiye for r in leaves if r.ana_hesap == "100"), ZERO)
-    if kasa_bakiye >= kasa_esik:
-        findings.append(
-            AuditFinding(
-                "UYARI",
-                "Kasa Adat Riski",
-                "100",
-                f"Kasa bakiyesi eşik ({kasa_esik:,.2f}) üzerinde",
-                kasa_bakiye,
+    if not income_only:
+        # 3. Aynı Kişi/Kuruluş + Aynı Döviz Cinsi Çoklu Bakiye / Mahsup Tespiti
+        cari_rows = [
+            r
+            for r in leaves
+            if r.ana_hesap in CARI_GRUPLAR and (r.borc_bakiye > ZERO or r.alacak_bakiye > ZERO)
+        ]
+        for entity_name, rows in _group_cari_entities(cari_rows):
+            has_borc = any(r.borc_bakiye > ZERO for r in rows)
+            has_alacak = any(r.alacak_bakiye > ZERO for r in rows)
+            kodlar = "\n".join(r.kod for r in rows)
+            toplam = sum((r.borc_bakiye + r.alacak_bakiye for r in rows), ZERO)
+            tur = (
+                "Karşılıklı Mahsup Adayı"
+                if (has_borc and has_alacak)
+                else "Çoklu Hesap Virman Adayı"
             )
-        )
-    for ortak_kod, acik in (
-        ("131", "Ortaklardan Alacaklar adat riski"),
-        ("331", "Ortaklara Borçlar örtülü sermaye kontrolü"),
-    ):
-        tutar = sum(
-            (r.borc_bakiye + r.alacak_bakiye for r in leaves if r.ana_hesap == ortak_kod), ZERO
-        )
-        if tutar > ZERO:
-            findings.append(AuditFinding("BILGI", "Ortaklar Cari", ortak_kod, acik, tutar))
+            doviz = rows[0].doviz
+            doviz_not = f" [{doviz}]" if doviz else ""
+            detaylar = "\n".join(f"• {r.kod}: {_format_row_balance(r)}" for r in rows)
+            findings.append(
+                AuditFinding(
+                    "UYARI",
+                    tur,
+                    kodlar,
+                    f"{entity_name}{doviz_not}\n{detaylar}",
+                    toplam,
+                )
+            )
+
+        # 4. Kasa ve Ortaklar Cari Riski
+        kasa_bakiye = sum((r.borc_bakiye for r in leaves if r.ana_hesap == "100"), ZERO)
+        if kasa_bakiye >= kasa_esik:
+            findings.append(
+                AuditFinding(
+                    "UYARI",
+                    "Kasa Adat Riski",
+                    "100",
+                    f"Kasa bakiyesi eşik ({kasa_esik:,.2f}) üzerinde",
+                    kasa_bakiye,
+                )
+            )
+        for ortak_kod, acik in (
+            ("131", "Ortaklardan Alacaklar adat riski"),
+            ("331", "Ortaklara Borçlar örtülü sermaye kontrolü"),
+        ):
+            tutar = sum(
+                (r.borc_bakiye + r.alacak_bakiye for r in leaves if r.ana_hesap == ortak_kod), ZERO
+            )
+            if tutar > ZERO:
+                findings.append(AuditFinding("BILGI", "Ortaklar Cari", ortak_kod, acik, tutar))
 
     # 5. 7/A Yansıtma Mutabakatı
-    for gider, yans, gt in (("740", "741", "622"), ("770", "771", "632"), ("780", "781", "660")):
+    for gider, yans, gt in YANSITMA_PAIRS:
         g_top = sum((r.borc_bakiye - r.alacak_bakiye for r in leaves if r.ana_hesap == gider), ZERO)
         y_top = sum((r.alacak_bakiye - r.borc_bakiye for r in leaves if r.ana_hesap == yans), ZERO)
         fark = abs(g_top - y_top)

@@ -10,6 +10,18 @@ from mizan_analiz.reader import ZERO, MizanData
 
 TWO_PLACES = Decimal("0.01")
 
+YANSITMA_TO_GT: tuple[tuple[str, str, str, str], ...] = (
+    ("710", "711", "620", "Satılan Mamuller Maliyeti (710/711 Yansıtılmamış)"),
+    ("720", "721", "620", "Satılan Mamuller Maliyeti (720/721 Yansıtılmamış)"),
+    ("730", "731", "620", "Satılan Mamuller Maliyeti (730/731 Yansıtılmamış)"),
+    ("740", "741", "622", "Satılan Hizmet Maliyeti (740/741 Yansıtılmamış)"),
+    ("750", "751", "630", "Ar-Ge Giderleri (750/751 Yansıtılmamış)"),
+    ("760", "761", "631", "Pazarlama Satış ve Dağıtım Giderleri (760/761 Yansıtılmamış)"),
+    ("770", "771", "632", "Genel Yönetim Giderleri (770/771 Yansıtılmamış)"),
+    ("780", "781", "660", "Finansman Giderleri (780/781 Yansıtılmamış)"),
+)
+KNOWN_7_ACCOUNTS = {code for gider, yans, _, _ in YANSITMA_TO_GT for code in (gider, yans)}
+
 
 class ReconciliationError(ValueError):
     """Mizan ile üretilen finansal tablolar arasında kuruş farkı tespit edildiğinde fırlar."""
@@ -33,6 +45,17 @@ class Account3Summary:
     def gt_net(self) -> Decimal:
         """Gelir Tablosu yönü: Alacak bakiye (+), Borç bakiye (-)."""
         return self.alacak_bakiye - self.borc_bakiye
+
+
+@dataclass(frozen=True, slots=True)
+class ProformaGtEntry:
+    kod: str
+    hedef_kod: str
+    ad: str
+    section: str
+    borc_bakiye: Decimal
+    alacak_bakiye: Decimal
+    gt_net: Decimal
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,11 +108,14 @@ class FinancialReport:
     olagandisi_giderler: Decimal
     gt_hesaplanan_kar: Decimal
     kkeg_689: Decimal
+    kkeg_950: Decimal
+    unreflected_7_net: Decimal
     ttk376: Ttk376Result | None
     ratios: FinancialRatios
     maliyet_dagilimi: list[tuple[str, Decimal]]
     accounts_3: dict[str, Account3Summary]
     gt_accounts: list[Account3Summary]
+    proforma_gt_accounts: list[ProformaGtEntry]
     cost_accounts_7: list[Account3Summary]
 
 
@@ -153,15 +179,62 @@ def classify_gt_section(kod: str) -> str:
     return "J"
 
 
+def _build_proforma_7xx(accounts_3: dict[str, Account3Summary]) -> list[ProformaGtEntry]:
+    """Yansıtılmamış açık 7'li maliyet/gider hesaplarını ilgili 6xx GT bölümlerine eşler."""
+    entries: list[ProformaGtEntry] = []
+    for gider, yans, hedef_gt, ad in YANSITMA_TO_GT:
+        g_net = accounts_3[gider].net_bakiye if gider in accounts_3 else ZERO
+        y_net = accounts_3[yans].net_bakiye if yans in accounts_3 else ZERO
+        pair_net = g_net + y_net
+        if pair_net == ZERO:
+            continue
+        entries.append(
+            ProformaGtEntry(
+                kod=f"{gider}→{hedef_gt}",
+                hedef_kod=hedef_gt,
+                ad=ad,
+                section=classify_gt_section(hedef_gt),
+                borc_bakiye=pair_net if pair_net > ZERO else ZERO,
+                alacak_bakiye=abs(pair_net) if pair_net < ZERO else ZERO,
+                gt_net=-pair_net,
+            )
+        )
+
+    other_net = sum(
+        (
+            a.net_bakiye
+            for k, a in accounts_3.items()
+            if k.startswith("7") and k not in KNOWN_7_ACCOUNTS
+        ),
+        ZERO,
+    )
+    if other_net != ZERO:
+        entries.append(
+            ProformaGtEntry(
+                kod="7xx→632",
+                hedef_kod="632",
+                ad="Diğer Yansıtılmamış 7'li Hesaplar",
+                section="E",
+                borc_bakiye=other_net if other_net > ZERO else ZERO,
+                alacak_bakiye=abs(other_net) if other_net < ZERO else ZERO,
+                gt_net=-other_net,
+            )
+        )
+    return entries
+
+
 def compute_financials(mizan: MizanData) -> FinancialReport:
     accounts_3 = _aggregate_3digit(mizan)
     gt_accounts = [a for k, a in accounts_3.items() if k.startswith("6") and k != "690"]
     cost_accounts_7 = [a for k, a in accounts_3.items() if k.startswith("7")]
+    proforma_gt_accounts = _build_proforma_7xx(accounts_3)
 
-    # Gelir Tablosu (her 6xx hesabı dinamik olarak A-J'ye düşer -> sıfır kaçak)
+    # Gelir Tablosu (6xx + yansıtılmamış açık 7xx -> sıfır kaçak)
     sec_totals: dict[str, Decimal] = defaultdict(lambda: ZERO)
     for acc in gt_accounts:
         sec_totals[classify_gt_section(acc.kod)] += acc.gt_net
+    for p in proforma_gt_accounts:
+        sec_totals[p.section] += p.gt_net
 
     brut_satislar = sec_totals["A"]
     satis_indirimleri = -sec_totals["B"]
@@ -178,17 +251,20 @@ def compute_financials(mizan: MizanData) -> FinancialReport:
 
     gt_hesaplanan_kar = sum(sec_totals.values(), ZERO)
     kkeg_689 = accounts_3["689"].net_bakiye if "689" in accounts_3 else ZERO
+    kkeg_950 = accounts_3["950"].net_bakiye if "950" in accounts_3 else ZERO
 
     grup6_net = -sum((r.net_bakiye for r in mizan.leaf_rows if r.sinif == "6"), ZERO)
-    donem_net_kari = grup6_net
+    grup7_net = sum((r.net_bakiye for r in mizan.leaf_rows if r.sinif == "7"), ZERO)
+    donem_net_kari = grup6_net - grup7_net
 
-    # Fail-fast GT iç kontrolü (690 hariç 6'lı hesaplar toplamı == gt_hesaplanan_kar)
+    # Fail-fast GT iç kontrolü (690 hariç 6'lı + açık 7'li toplamı == gt_hesaplanan_kar)
     mizan_6_no_690 = -sum(
         (r.net_bakiye for r in mizan.leaf_rows if r.sinif == "6" and r.ana_hesap != "690"), ZERO
     )
-    if abs(mizan_6_no_690 - gt_hesaplanan_kar) >= TWO_PLACES:
+    mizan_gt_expected = mizan_6_no_690 - grup7_net
+    if abs(mizan_gt_expected - gt_hesaplanan_kar) >= TWO_PLACES:
         raise ReconciliationError(
-            f"Gelir Tablosu iç kontrol hatası: Mizan={mizan_6_no_690} != GT={gt_hesaplanan_kar}"
+            f"Gelir Tablosu iç kontrol hatası: Mizan={mizan_gt_expected} != GT={gt_hesaplanan_kar}"
         )
 
     # Bilanço (1-5 grubu: dinamik toplam -> sıfır kaçak)
@@ -224,34 +300,31 @@ def compute_financials(mizan: MizanData) -> FinancialReport:
     pasif = kvyk + uvyk + net_ozkaynak
     bilanco_fark = aktif - pasif
 
-    # TTK 376
+    # TTK 376 (yalnızca kümülatif mizanlarda ve 500/540 taban değeri mevcutsa hesaplanır)
     ttk376: Ttk376Result | None = None
-    if mizan.has_balance_sheet:
+    if mizan.has_balance_sheet and not mizan.is_period_movement:
         sermaye = -accounts_3["500"].net_bakiye if "500" in accounts_3 else ZERO
         yasal = -accounts_3["540"].net_bakiye if "540" in accounts_3 else ZERO
         taban = sermaye + yasal
-        kayip = (
-            (((taban - net_ozkaynak) / taban) * Decimal("100")).quantize(TWO_PLACES)
-            if taban > ZERO
-            else ZERO
-        )
-        if net_ozkaynak < ZERO:
-            durum = "BORCA BATIK (TTK m.376/3)"
-        elif taban > ZERO and kayip > Decimal("66.66"):
-            durum = "2/3 SERMAYE KAYBI (TTK m.376/2)"
-        elif taban > ZERO and kayip >= Decimal("50.00"):
-            durum = "1/2 SERMAYE KAYBI (TTK m.376/1)"
-        else:
-            durum = "SAĞLIKLI (TTK 376 riski yok)"
+        if taban > ZERO:
+            kayip = (((taban - net_ozkaynak) / taban) * Decimal("100")).quantize(TWO_PLACES)
+            if net_ozkaynak < ZERO:
+                durum = "BORCA BATIK (TTK m.376/3)"
+            elif kayip > Decimal("66.66"):
+                durum = "2/3 SERMAYE KAYBI (TTK m.376/2)"
+            elif kayip >= Decimal("50.00"):
+                durum = "1/2 SERMAYE KAYBI (TTK m.376/1)"
+            else:
+                durum = "SAĞLIKLI (TTK 376 riski yok)"
 
-        ttk376 = Ttk376Result(
-            sermaye=sermaye,
-            yasal_yedekler=yasal,
-            taban_deger=taban,
-            net_ozkaynak=net_ozkaynak,
-            kayip_orani_yuzde=kayip,
-            durum=durum,
-        )
+            ttk376 = Ttk376Result(
+                sermaye=sermaye,
+                yasal_yedekler=yasal,
+                taban_deger=taban,
+                net_ozkaynak=net_ozkaynak,
+                kayip_orani_yuzde=kayip,
+                durum=durum,
+            )
 
     # Finansal Rasyolar
     hazir = sum((a.net_bakiye for k, a in accounts_3.items() if k.startswith("10")), ZERO)
@@ -304,10 +377,13 @@ def compute_financials(mizan: MizanData) -> FinancialReport:
         olagandisi_giderler=olagandisi_giderler,
         gt_hesaplanan_kar=gt_hesaplanan_kar,
         kkeg_689=kkeg_689,
+        kkeg_950=kkeg_950,
+        unreflected_7_net=grup7_net,
         ttk376=ttk376,
         ratios=ratios,
         maliyet_dagilimi=maliyet_dagilimi,
         accounts_3=accounts_3,
         gt_accounts=gt_accounts,
+        proforma_gt_accounts=proforma_gt_accounts,
         cost_accounts_7=cost_accounts_7,
     )
