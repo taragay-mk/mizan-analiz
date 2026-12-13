@@ -318,8 +318,10 @@ def test_entity_matching_136_vkn_case_insensitive_and_per_account_balances(tmp_p
     assert "120.2222222222" not in delta[0].hesap_kodu
     assert "136.90.0001: 50,000.00 (B)" in delta[0].aciklama
     assert "320.2222222222: 382,000.00 (A)" in delta[0].aciklama
+    assert delta[0].tutar == Decimal("-332000.00")
 
     eps = [f for f in multi if "EPSİLON" in f.aciklama]
     assert len(eps) == 1
     assert "120.3333333333: 700.00 (B)" in eps[0].aciklama
     assert "320.3333333333: 200.00 (A)" in eps[0].aciklama
+    assert eps[0].tutar == Decimal("500.00")

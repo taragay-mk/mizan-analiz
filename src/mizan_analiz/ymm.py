@@ -380,7 +380,7 @@ def run_ymm_checks(
             has_borc = any(r.borc_bakiye > ZERO for r in rows)
             has_alacak = any(r.alacak_bakiye > ZERO for r in rows)
             kodlar = "\n".join(r.kod for r in rows)
-            toplam = sum((r.borc_bakiye + r.alacak_bakiye for r in rows), ZERO)
+            net_toplam = sum((r.net_bakiye for r in rows), ZERO)
             tur = (
                 "Karşılıklı Mahsup Adayı"
                 if (has_borc and has_alacak)
@@ -395,7 +395,7 @@ def run_ymm_checks(
                     tur,
                     kodlar,
                     f"{entity_name}{doviz_not}\n{detaylar}",
-                    toplam,
+                    net_toplam,
                 )
             )
 
