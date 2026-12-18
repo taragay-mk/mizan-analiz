@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import csv
+import math
 import re
 import unicodedata
 from dataclasses import dataclass
@@ -9,7 +11,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
-import pandas as pd
+from openpyxl import load_workbook
 
 ZERO = Decimal("0.00")
 TWO_PLACES = Decimal("0.01")
@@ -98,7 +100,7 @@ def _norm(val: Any) -> str:
 
 
 def parse_decimal(value: Any) -> Decimal:
-    if value is None or (isinstance(value, float) and pd.isna(value)):
+    if value is None or (isinstance(value, float) and math.isnan(value)):
         return ZERO
     if isinstance(value, Decimal):
         return value.quantize(TWO_PLACES)
@@ -121,7 +123,7 @@ def parse_decimal(value: Any) -> Decimal:
 
 
 def _parse_currency(val: Any) -> str:
-    if val is None or (isinstance(val, float) and pd.isna(val)):
+    if val is None or (isinstance(val, float) and math.isnan(val)):
         return ""
     text = str(val).strip().upper()
     if not text or text in ("NAN", "-"):
@@ -133,34 +135,59 @@ def _parse_currency(val: Any) -> str:
     return ""
 
 
-def _detect_cols(columns: list[Any]) -> dict[str, Any]:
-    found: dict[str, Any] = {}
-    for col in columns:
+def _cell(row: list[Any], idx: int) -> Any:
+    return row[idx] if idx < len(row) else None
+
+
+def _detect_cols(columns: list[Any]) -> dict[str, int]:
+    found: dict[str, int] = {}
+    for idx, col in enumerate(columns):
         norm = _norm(col)
         for canonical, aliases in COL_ALIASES.items():
             if canonical not in found and norm in aliases:
-                found[canonical] = col
+                found[canonical] = idx
     if "doviz" not in found and "ad" in found and "borc" in found:
-        col_list = list(columns)
-        ad_idx = col_list.index(found["ad"])
-        borc_idx = col_list.index(found["borc"])
+        ad_idx = found["ad"]
+        borc_idx = found["borc"]
         if borc_idx - ad_idx == 2:
-            mid_col = col_list[ad_idx + 1]
+            mid_col = columns[ad_idx + 1]
             mid_norm = _norm(mid_col)
             if not mid_norm or mid_norm.startswith("unnamed:"):
-                found["doviz"] = mid_col
+                found["doviz"] = ad_idx + 1
     return found
 
 
-def _read_raw(path: Path) -> pd.DataFrame:
-    if path.suffix.lower() == ".csv":
+def _read_raw(path: Path) -> list[list[Any]]:
+    suffix = path.suffix.lower()
+    if suffix == ".xls":
+        raise ValueError(
+            f"Eski .xls formatı desteklenmiyor: {path}. "
+            "Lütfen dosyayı önce .xlsx formatına dönüştürün."
+        )
+    if suffix == ".csv":
         for enc in ("utf-8-sig", "cp1254", "latin-1"):
             try:
-                return pd.read_csv(path, sep=None, engine="python", encoding=enc, dtype=str)
+                with path.open("r", encoding=enc, newline="") as fh:
+                    sample = fh.read(4096)
+                    if not sample:
+                        return []
+                    fh.seek(0)
+                    try:
+                        dialect = csv.Sniffer().sniff(sample, delimiters=",;\t|")
+                    except csv.Error:
+                        dialect = csv.excel
+                    return [list(row) for row in csv.reader(fh, dialect)]
             except UnicodeDecodeError:
                 continue
         raise ValueError(f"CSV kodlaması okunamadı: {path}")
-    return pd.read_excel(path, dtype=object)
+    wb = load_workbook(path, read_only=True, data_only=True)
+    try:
+        ws = wb.active
+        if ws is None:
+            return []
+        return [list(row) for row in ws.iter_rows(values_only=True)]
+    finally:
+        wb.close()
 
 
 def sanitize_ascii(text: str) -> str:
@@ -186,27 +213,23 @@ def _is_company_candidate(text: str) -> bool:
     return not re.fullmatch(r"[\d.,\s]+", text)
 
 
-def _extract_metadata(df_raw: pd.DataFrame, header_idx: int) -> tuple[str, str, bool, str, str]:
+def _extract_metadata(
+    raw_rows: list[list[Any]], header_idx: int
+) -> tuple[str, str, bool, str, str]:
     donem = ""
     tarih_araligi = ""
     fallback_date = ""
     company_name = ""
     title_aylik = False
 
-    col_cells = [
-        str(c).strip()
-        for c in df_raw.columns
-        if c is not None
-        and not str(c).startswith("Unnamed:")
-        and not re.fullmatch(r"\s*(\.\d+)?", str(c))
-    ]
-    col_line = " ".join(c for c in col_cells if c)
-    candidate_lines: list[str] = [col_line] if col_line else []
+    candidate_lines: list[str] = []
     for idx in range(header_idx):
         cells = [
             str(v or "").strip()
-            for v in df_raw.iloc[idx].values
-            if v is not None and not re.fullmatch(r"\s*(\.\d+)?", str(v))
+            for v in raw_rows[idx]
+            if v is not None
+            and not str(v).startswith("Unnamed:")
+            and not re.fullmatch(r"\s*(\.\d+)?", str(v))
         ]
         joined = " ".join(c for c in cells if c and c.lower() != "nan")
         if joined:
@@ -258,22 +281,24 @@ def _extract_metadata(df_raw: pd.DataFrame, header_idx: int) -> tuple[str, str, 
 
 
 def _locate_table(
-    df_raw: pd.DataFrame,
-) -> tuple[pd.DataFrame, dict[str, Any], str, str, str, bool, str, str]:
-    direct = _detect_cols(list(df_raw.columns))
-    if {"kod", "borc", "alacak"}.issubset(direct):
-        mode = "Standart Luca" if "Hesap Kodu" in df_raw.columns else "Esnek Mizan"
-        return df_raw, direct, mode, "", "", False, "", ""
+    raw_rows: list[list[Any]],
+) -> tuple[list[list[Any]], dict[str, int], str, str, str, bool, str, str]:
+    if not raw_rows:
+        raise ValueError("Mizan sütunları (Hesap Kodu, Borç, Alacak) bulunamadı. Mevcut: []")
 
-    for idx in range(min(15, len(df_raw))):
-        vals = list(df_raw.iloc[idx].values)
+    header_row = raw_rows[0]
+    direct = _detect_cols(header_row)
+    if {"kod", "borc", "alacak"}.issubset(direct):
+        mode = "Standart Luca" if "Hesap Kodu" in header_row else "Esnek Mizan"
+        return raw_rows[1:], direct, mode, "", "", False, "", ""
+
+    for idx in range(1, min(16, len(raw_rows))):
+        vals = raw_rows[idx]
         found = _detect_cols(vals)
         if {"kod", "borc", "alacak"}.issubset(found):
-            donem, tarih_araligi, is_period, yyyymm, company_name = _extract_metadata(df_raw, idx)
-            sub = df_raw.iloc[idx + 1 :].copy()
-            sub.columns = vals
+            donem, tarih_araligi, is_period, yyyymm, company_name = _extract_metadata(raw_rows, idx)
             return (
-                sub.reset_index(drop=True),
+                raw_rows[idx + 1 :],
                 found,
                 "Luca Başlık Tespiti",
                 donem,
@@ -283,9 +308,7 @@ def _locate_table(
                 company_name,
             )
 
-    raise ValueError(
-        f"Mizan sütunları (Hesap Kodu, Borç, Alacak) bulunamadı. Mevcut: {list(df_raw.columns)}"
-    )
+    raise ValueError(f"Mizan sütunları (Hesap Kodu, Borç, Alacak) bulunamadı. Mevcut: {header_row}")
 
 
 def filter_income_accounts(mizan: MizanData) -> MizanData:
@@ -325,9 +348,9 @@ def _mark_leaves(raw_rows: list[MizanRow]) -> list[MizanRow]:
 
 
 def read_mizan(path: Path) -> MizanData:
-    df_raw = _read_raw(path)
+    raw_rows = _read_raw(path)
     (
-        df,
+        data_rows,
         cols,
         detected_mode,
         donem,
@@ -335,27 +358,27 @@ def read_mizan(path: Path) -> MizanData:
         is_period_movement,
         period_yyyymm,
         company_name,
-    ) = _locate_table(df_raw)
+    ) = _locate_table(raw_rows)
 
     parsed: list[MizanRow] = []
-    for _, row in df.iterrows():
-        raw_code = str(row[cols["kod"]] or "").strip()
+    for row in data_rows:
+        raw_code = str(_cell(row, cols["kod"]) or "").strip()
         if not raw_code or raw_code.lower() in ("nan", "toplam", "genel toplam"):
             continue
         code = raw_code.split()[0].strip()
         if not CODE_RE.match(code):
             continue
 
-        ad = str(row[cols["ad"]] or "").strip() if "ad" in cols else ""
+        ad = str(_cell(row, cols["ad"]) or "").strip() if "ad" in cols else ""
         if ad.lower() == "nan":
             ad = ""
-        doviz = _parse_currency(row[cols["doviz"]]) if "doviz" in cols else ""
-        borc = parse_decimal(row[cols["borc"]])
-        alacak = parse_decimal(row[cols["alacak"]])
+        doviz = _parse_currency(_cell(row, cols["doviz"])) if "doviz" in cols else ""
+        borc = parse_decimal(_cell(row, cols["borc"]))
+        alacak = parse_decimal(_cell(row, cols["alacak"]))
 
         if "borc_bakiye" in cols and "alacak_bakiye" in cols:
-            bb = parse_decimal(row[cols["borc_bakiye"]])
-            ab = parse_decimal(row[cols["alacak_bakiye"]])
+            bb = parse_decimal(_cell(row, cols["borc_bakiye"]))
+            ab = parse_decimal(_cell(row, cols["alacak_bakiye"]))
         else:
             diff = borc - alacak
             bb = diff if diff > ZERO else ZERO

@@ -1,6 +1,6 @@
 # mizan-analiz
 
-Luca MMP veya standart TDHP mizan dosyalarını (`.xlsx`, `.xls`, `.csv`) tamamen **çevrimdışı** ve `Decimal` hassasiyetiyle analiz eden CLI aracı.
+Luca MMP veya standart TDHP mizan dosyalarını (`.xlsx`, `.csv`) tamamen **çevrimdışı** ve `Decimal` hassasiyetiyle analiz eden CLI aracı.
 
 ### 3 Aşamalı Analiz Mimarisi
 1. **YMM Analitik Kusur Tespiti (`ymm`):** Yorum yapmaz; yalnızca deterministik kusurları yakalar:

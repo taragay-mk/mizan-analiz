@@ -34,7 +34,7 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
-    parser.add_argument("input_file", type=Path, help="Mizan dosyası (.xlsx, .xls veya .csv).")
+    parser.add_argument("input_file", type=Path, help="Mizan dosyası (.xlsx veya .csv).")
     parser.add_argument(
         "--mode",
         choices=("auto", "hepsi", "ymm", "kumulatif", "aylik"),

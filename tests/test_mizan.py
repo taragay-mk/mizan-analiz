@@ -5,13 +5,34 @@ from __future__ import annotations
 from decimal import Decimal
 from pathlib import Path
 
-import pandas as pd
-from openpyxl import load_workbook
+import pytest
+from openpyxl import Workbook, load_workbook
 
 from mizan_analiz.cli import main
 from mizan_analiz.financials import compute_financials
 from mizan_analiz.reader import read_mizan
 from mizan_analiz.ymm import run_ymm_checks
+
+
+def _write_dicts_xlsx(path: Path, rows: list[dict[str, object]]) -> None:
+    wb = Workbook()
+    ws = wb.active
+    assert ws is not None
+    if rows:
+        headers = list(rows[0].keys())
+        ws.append(headers)
+        for row in rows:
+            ws.append([row.get(h) for h in headers])
+    wb.save(path)
+
+
+def _write_rows_xlsx(path: Path, rows: list[list[object]]) -> None:
+    wb = Workbook()
+    ws = wb.active
+    assert ws is not None
+    for row in rows:
+        ws.append(row)
+    wb.save(path)
 
 
 def _write_sample_mizan(path: Path) -> None:
@@ -25,7 +46,7 @@ def _write_sample_mizan(path: Path) -> None:
         {"Hesap Kodu": "770.01", "Hesap Adı": "GYG PERSONEL", "Borç": 10000, "Alacak": 0},
         {"Hesap Kodu": "771.01", "Hesap Adı": "GYG YANSITMA", "Borç": 0, "Alacak": 10000},
     ]
-    pd.DataFrame(rows).to_excel(path, index=False)
+    _write_dicts_xlsx(path, rows)
 
 
 def test_ymm_and_financials(tmp_path: Path) -> None:
@@ -81,7 +102,7 @@ def test_monthly_mode_includes_gt_and_cost_reconciliation(tmp_path: Path) -> Non
         {"Hesap Kodu": "740.01", "Hesap Adı": "HİZMET ÜRETİM", "Borç": 30000, "Alacak": 30000},
         {"Hesap Kodu": "741.01", "Hesap Adı": "HİZMET YANSITMA", "Borç": 30000, "Alacak": 30000},
     ]
-    pd.DataFrame(rows).to_excel(xlsx, index=False)
+    _write_dicts_xlsx(xlsx, rows)
 
     rc = main([str(xlsx), "--mode", "aylik", "--output", str(out), "--no-brief"])
     assert rc == 0
@@ -120,7 +141,7 @@ def test_alphanumeric_subcodes_luca_headers_and_turkish_entity_norm(tmp_path: Pa
         ["500", "SERMAYE", None, 0, 18000, None, 18000],
         ["500.01", "SERMAYE", "TL", 0, 18000, None, 18000],
     ]
-    pd.DataFrame(rows).to_excel(xlsx, index=False, header=False)
+    _write_rows_xlsx(xlsx, rows)
 
     mizan = read_mizan(xlsx)
     assert mizan.is_period_movement is False
@@ -162,7 +183,7 @@ def test_period_movement_mizan_with_unclosed_7xx_balances(tmp_path: Path) -> Non
         ["770.01", "Genel Yönetim Gideri", "TL", 1000, 0, 1000, None],
         ["800.01", "Yönetim İzleme", "TL", 500, 500, None, None],
     ]
-    pd.DataFrame(rows).to_excel(xlsx, index=False, header=False)
+    _write_rows_xlsx(xlsx, rows)
 
     mizan = read_mizan(xlsx)
     assert mizan.is_period_movement is True
@@ -237,8 +258,8 @@ def test_default_output_prefixes_for_monthly_and_ytd(tmp_path: Path) -> None:
         ["100.01", "Kasa", "TL", 6000, 0, 6000, None],
         ["500.01", "Sermaye", "TL", 0, 6000, None, 6000],
     ]
-    pd.DataFrame(aylik_rows).to_excel(aylik_xlsx, index=False, header=False)
-    pd.DataFrame(ytd_rows).to_excel(ytd_xlsx, index=False, header=False)
+    _write_rows_xlsx(aylik_xlsx, aylik_rows)
+    _write_rows_xlsx(ytd_xlsx, ytd_rows)
 
     assert main([str(aylik_xlsx)]) == 0
     assert (tmp_path / "ABB_202611_ORNEK_LOJISTIK_A_S_Analiz.xlsx").is_file()
@@ -272,7 +293,7 @@ def test_currency_aware_virman_and_mahsup_detection(tmp_path: Path) -> None:
         ["320.01.0003", "GAMA LOJİSTİK A.Ş.", "TRY", 0, 700, None, 700],
         ["500.01", "SERMAYE", "TL", 0, 27300, None, 27300],
     ]
-    pd.DataFrame(rows).to_excel(xlsx, index=False, header=False)
+    _write_rows_xlsx(xlsx, rows)
 
     mizan = read_mizan(xlsx)
     findings = run_ymm_checks(mizan)
@@ -305,7 +326,7 @@ def test_entity_matching_136_vkn_case_insensitive_and_per_account_balances(tmp_p
         ["320.3333333333", "EPSİLON LİMAN HİZMETLERİ NAK. LTD. ŞTİ.", "TL", 0, 200, None, 200],
         ["500.01", "SERMAYE", "TL", 331500, 0, 331500, None],
     ]
-    pd.DataFrame(rows).to_excel(xlsx, index=False, header=False)
+    _write_rows_xlsx(xlsx, rows)
 
     mizan = read_mizan(xlsx)
     findings = run_ymm_checks(mizan)
@@ -354,7 +375,7 @@ def test_ortaklar_cari_offset_kvk12_fuzzy_and_kasa_500k(tmp_path: Path, monkeypa
         ["600.01", "SATIŞLAR", "TL", 0, 1500000, None, 1500000],
         ["622.01", "MALİYET", "TL", 805000, 0, 805000, None],
     ]
-    pd.DataFrame(rows).to_excel(xlsx, index=False, header=False)
+    _write_rows_xlsx(xlsx, rows)
 
     mizan = read_mizan(xlsx)
     fin = compute_financials(mizan)
@@ -389,3 +410,22 @@ def test_ortaklar_cari_offset_kvk12_fuzzy_and_kasa_500k(tmp_path: Path, monkeypa
     )
     assert "Yerel LLM YMM Risk Yorumu (gemma4:e4b)" in brief_md
     assert "KVK m.12 riski var" in brief_md
+
+
+def test_read_mizan_csv_cp1254_and_rejects_xls(tmp_path: Path) -> None:
+    csv_path = tmp_path / "mizan_cp1254.csv"
+    csv_path.write_bytes(
+        (
+            "Hesap Kodu;Hesap Adı;Borç;Alacak\n"
+            "100.01;MERKEZ KASA;1000,00;0,00\n"
+            "500.01;SERMAYE;0,00;1000,00\n"
+        ).encode("cp1254")
+    )
+    mizan = read_mizan(csv_path)
+    assert len(mizan.leaf_rows) == 2
+    assert mizan.leaf_rows[0].borc == Decimal("1000.00")
+
+    xls_path = tmp_path / "eski.xls"
+    xls_path.write_bytes(b"dummy")
+    with pytest.raises(ValueError, match=r"\.xls.*\.xlsx"):
+        read_mizan(xls_path)
