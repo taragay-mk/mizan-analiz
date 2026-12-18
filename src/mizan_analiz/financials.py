@@ -307,7 +307,10 @@ def compute_financials(mizan: MizanData) -> FinancialReport:
         yasal = -accounts_3["540"].net_bakiye if "540" in accounts_3 else ZERO
         taban = sermaye + yasal
         if taban > ZERO:
-            kayip = (((taban - net_ozkaynak) / taban) * Decimal("100")).quantize(TWO_PLACES)
+            kayip = max(
+                ZERO,
+                (((taban - net_ozkaynak) / taban) * Decimal("100")).quantize(TWO_PLACES),
+            )
             if net_ozkaynak < ZERO:
                 durum = "BORCA BATIK (TTK m.376/3)"
             elif kayip > Decimal("66.66"):

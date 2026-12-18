@@ -2,11 +2,29 @@
 
 from __future__ import annotations
 
+import json
+import re
+import urllib.request
 from pathlib import Path
 
 from mizan_analiz.financials import FinancialReport
 from mizan_analiz.reader import MizanData
 from mizan_analiz.ymm import AuditFinding
+
+DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434/api/chat"
+DEFAULT_OLLAMA_MODEL = "gemma4:e4b"
+
+_YMM_SYSTEM_PROMPT = (
+    "Sen kıdemli bir Türkiye Yeminli Mali Müşaviri (YMM) ve vergi denetçisisin. "
+    "Yalnızca verilen brifingdeki doğrulanmış rakamlara dayan; yeni rakam veya hesap uydurma. "
+    "Not: Pasif hesaplardaki (320, 335, 336, 340, 368) borç bakiyeleri ödenmemiş borç değil, "
+    "fazla ödeme, verilen avans veya virman/kayıt hatası göstergesidir. "
+    "Yanıtı kısa, net ve Türkçe olarak şu 4 başlıkta ver:\n"
+    "1) Kritik Vergi / Denetim Riskleri (KVK m.12, adat, TTK 376 vb.)\n"
+    "2) Mahsup / Virman & Onay Bekleyen Olası Eşleşmeler\n"
+    "3) Ters Bakiye / Muhasebe Düzeltme Aksiyonları\n"
+    "4) Öncelikli 3 Aksiyon"
+)
 
 
 def build_llm_brief(
@@ -76,3 +94,32 @@ def build_llm_brief(
 def write_llm_brief(content: str, path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content, encoding="utf-8")
+
+
+def generate_llm_yorum(
+    brief_md: str,
+    *,
+    model: str = DEFAULT_OLLAMA_MODEL,
+    ollama_url: str = DEFAULT_OLLAMA_URL,
+    timeout_sec: float = 90.0,
+) -> str:
+    """Yerel Ollama üzerinden token-dostu YMM brifingi için Türkçe risk yorumu üretir."""
+    payload = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": _YMM_SYSTEM_PROMPT},
+            {"role": "user", "content": brief_md},
+        ],
+        "stream": False,
+        "think": False,
+        "options": {"temperature": 0.1, "num_ctx": 8192},
+    }
+    req = urllib.request.Request(
+        ollama_url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    raw = str(data.get("message", {}).get("content", ""))
+    return re.sub(r"<think>.*?</think>", "", raw, flags=re.DOTALL).strip()

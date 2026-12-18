@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import difflib
 import re
 from collections import defaultdict
 from dataclasses import dataclass
 from decimal import Decimal
 
 from mizan_analiz.reader import ZERO, MizanData, MizanRow, tr_lower
+
+DEFAULT_KASA_ESIK = Decimal("500000.00")
 
 # Düzenleyici (-) hesaplar: normal karakterleri ana sınıfın tersidir.
 AKTIF_DUZENLEYICI = {
@@ -227,6 +230,53 @@ def _group_cari_entities(rows: list[MizanRow]) -> list[tuple[str, list[MizanRow]
     return result
 
 
+def _find_fuzzy_cari_assertions(
+    rows: list[MizanRow],
+    exact_groups: list[tuple[str, list[MizanRow]]],
+    min_score: float = 0.90,
+) -> list[tuple[int, MizanRow, MizanRow]]:
+    """Kesin VKN/ünvan eşleşmesi dışındaki olası cari çiftlerini onay uyarısı için listeler."""
+    already_linked: set[tuple[str, str]] = set()
+    for _, grp in exact_groups:
+        codes = [r.kod for r in grp]
+        for i in range(len(codes)):
+            for j in range(i + 1, len(codes)):
+                already_linked.add((min(codes[i], codes[j]), max(codes[i], codes[j])))
+
+    assertions: list[tuple[int, MizanRow, MizanRow]] = []
+    meta = [(_norm_entity(r.ad), _extract_vkn(r.kod) or _extract_vkn(r.ad)) for r in rows]
+
+    for i in range(len(rows)):
+        na, vkna = meta[i]
+        if len(na) < 4:
+            continue
+        toks_a = na.split()
+        for j in range(i + 1, len(rows)):
+            if rows[i].doviz != rows[j].doviz:
+                continue
+            nb, vknb = meta[j]
+            if len(nb) < 4:
+                continue
+            pair_key = (min(rows[i].kod, rows[j].kod), max(rows[i].kod, rows[j].kod))
+            if pair_key in already_linked:
+                continue
+            if vkna and vknb and vkna != vknb:
+                continue
+
+            toks_b = nb.split()
+            seq_ratio = difflib.SequenceMatcher(None, na, nb).ratio()
+            first_sim = difflib.SequenceMatcher(None, toks_a[0], toks_b[0]).ratio()
+            shared = set(toks_a) & set(toks_b)
+            tok_jaccard = len(shared) / max(len(set(toks_a) | set(toks_b)), 1)
+            blended = 0.5 * seq_ratio + 0.5 * tok_jaccard + (0.15 if first_sim >= 0.85 else 0.0)
+            score = max(seq_ratio, blended if first_sim >= 0.85 else seq_ratio)
+            if score >= min_score:
+                assertions.append((min(99, int(round(score * 100))), rows[i], rows[j]))
+
+    assertions.sort(key=lambda item: -item[0])
+    return assertions
+
+
 def _format_row_balance(r: MizanRow) -> str:
     if r.borc_bakiye > ZERO and r.alacak_bakiye > ZERO:
         return f"{r.borc_bakiye:,.2f} (B) / {r.alacak_bakiye:,.2f} (A)"
@@ -237,9 +287,10 @@ def _format_row_balance(r: MizanRow) -> str:
 
 def run_ymm_checks(
     mizan: MizanData,
-    kasa_esik: Decimal = Decimal("50000.00"),
+    kasa_esik: Decimal = DEFAULT_KASA_ESIK,
     *,
     income_only: bool = False,
+    fuzzy_threshold: float = 0.90,
 ) -> list[AuditFinding]:
     """Mizan üzerinde deterministik YMM analitik kontrollerini çalıştırır."""
     findings: list[AuditFinding] = []
@@ -376,7 +427,8 @@ def run_ymm_checks(
             for r in leaves
             if r.ana_hesap in CARI_GRUPLAR and (r.borc_bakiye > ZERO or r.alacak_bakiye > ZERO)
         ]
-        for entity_name, rows in _group_cari_entities(cari_rows):
+        exact_groups = _group_cari_entities(cari_rows)
+        for entity_name, rows in exact_groups:
             has_borc = any(r.borc_bakiye > ZERO for r in rows)
             has_alacak = any(r.alacak_bakiye > ZERO for r in rows)
             kodlar = "\n".join(r.kod for r in rows)
@@ -399,7 +451,26 @@ def run_ymm_checks(
                 )
             )
 
-        # 4. Kasa ve Ortaklar Cari Riski
+        fuzzy_rows = [r for r in cari_rows if r.ana_hesap not in ("131", "231", "331", "431")]
+        for pct, ra, rb in _find_fuzzy_cari_assertions(
+            fuzzy_rows, exact_groups, min_score=fuzzy_threshold
+        ):
+            doviz_not = f" [{ra.doviz}]" if ra.doviz else ""
+            findings.append(
+                AuditFinding(
+                    "UYARI",
+                    "Olası Cari Eşleşme (Onay Gerekli)",
+                    f"{ra.kod}\n{rb.kod}",
+                    (
+                        f"[Benzerlik %{pct} — Kullanıcı Onayı Gerekli]{doviz_not}\n"
+                        f"• {ra.kod} ({ra.ad}): {_format_row_balance(ra)}\n"
+                        f"• {rb.kod} ({rb.ad}): {_format_row_balance(rb)}"
+                    ),
+                    ra.net_bakiye + rb.net_bakiye,
+                )
+            )
+
+        # 4. Kasa ve Ortaklar Cari (131+231 vs 331+431 Mahsup + KVK m.12 Örtülü Sermaye)
         kasa_bakiye = sum((r.borc_bakiye for r in leaves if r.ana_hesap == "100"), ZERO)
         if kasa_bakiye >= kasa_esik:
             findings.append(
@@ -411,15 +482,89 @@ def run_ymm_checks(
                     kasa_bakiye,
                 )
             )
-        for ortak_kod, acik in (
-            ("131", "Ortaklardan Alacaklar adat riski"),
-            ("331", "Ortaklara Borçlar örtülü sermaye kontrolü"),
-        ):
-            tutar = sum(
-                (r.borc_bakiye + r.alacak_bakiye for r in leaves if r.ana_hesap == ortak_kod), ZERO
+
+        alacak_131 = sum((r.net_bakiye for r in leaves if r.ana_hesap in ("131", "231")), ZERO)
+        borc_331 = sum((-r.net_bakiye for r in leaves if r.ana_hesap in ("331", "431")), ZERO)
+        if alacak_131 != ZERO and borc_331 != ZERO:
+            net_ortak = alacak_131 - borc_331
+            hedef = (
+                "131/231 (Net Alacak)"
+                if net_ortak > ZERO
+                else ("331/431 (Net Borç)" if net_ortak < ZERO else "SIFIR")
             )
-            if tutar > ZERO:
-                findings.append(AuditFinding("BILGI", "Ortaklar Cari", ortak_kod, acik, tutar))
+            findings.append(
+                AuditFinding(
+                    "UYARI",
+                    "Ortaklar Cari Mahsup",
+                    "131+231 / 331+431",
+                    (
+                        f"131+231 net ({alacak_131:,.2f} TL) ile 331+431 net ({borc_331:,.2f} TL) "
+                        f"mahsup edilip tek hesapta ({hedef}: {abs(net_ortak):,.2f} TL) "
+                        "takip edilmelidir"
+                    ),
+                    abs(net_ortak),
+                )
+            )
+
+        net_after_offset = alacak_131 - borc_331
+        if net_after_offset > ZERO:
+            findings.append(
+                AuditFinding(
+                    "UYARI",
+                    "Ortaklar Cari (131/231)",
+                    "131/231",
+                    (
+                        "Mahsup sonrası net ortaklardan alacak bakiyesi (adat/faiz riski) — "
+                        f"brüt 131+231: {alacak_131:,.2f} TL"
+                    ),
+                    net_after_offset,
+                )
+            )
+        elif net_after_offset < ZERO:
+            net_borc = abs(net_after_offset)
+            if mizan.has_balance_sheet and not mizan.is_period_movement:
+                base_ozk = -sum((r.net_bakiye for r in leaves if r.sinif == "5"), ZERO)
+                limit_3x = max(base_ozk, ZERO) * Decimal("3")
+                if net_borc > limit_3x:
+                    findings.append(
+                        AuditFinding(
+                            "KRITIK",
+                            "Örtülü Sermaye Riski (KVK m.12)",
+                            "331/431",
+                            (
+                                f"Mahsup sonrası net 331+431 ({net_borc:,.2f} TL), "
+                                f"3x dönem başı özkaynak sınırını ({limit_3x:,.2f} TL; "
+                                f"5xx={base_ozk:,.2f} TL) aşıyor"
+                            ),
+                            net_borc - limit_3x,
+                        )
+                    )
+                else:
+                    findings.append(
+                        AuditFinding(
+                            "BILGI",
+                            "Ortaklar Cari (331/431)",
+                            "331/431",
+                            (
+                                f"Mahsup sonrası net ortaklara borç: {net_borc:,.2f} TL "
+                                f"(3x özkaynak sınırı: {limit_3x:,.2f} TL)"
+                            ),
+                            net_borc,
+                        )
+                    )
+            else:
+                findings.append(
+                    AuditFinding(
+                        "BILGI",
+                        "Ortaklar Cari (331/431)",
+                        "331/431",
+                        (
+                            f"Dönem net ortaklara borç: {net_borc:,.2f} TL "
+                            f"(brüt 331+431: {borc_331:,.2f} TL)"
+                        ),
+                        net_borc,
+                    )
+                )
 
     # 5. 7/A Yansıtma Mutabakatı
     for gider, yans, gt in YANSITMA_PAIRS:

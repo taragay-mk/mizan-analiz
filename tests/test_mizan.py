@@ -325,3 +325,67 @@ def test_entity_matching_136_vkn_case_insensitive_and_per_account_balances(tmp_p
     assert "120.3333333333: 700.00 (B)" in eps[0].aciklama
     assert "320.3333333333: 200.00 (A)" in eps[0].aciklama
     assert eps[0].tutar == Decimal("500.00")
+
+
+def test_ortaklar_cari_offset_kvk12_fuzzy_and_kasa_500k(tmp_path: Path, monkeypatch) -> None:
+    xlsx = tmp_path / "kvk12_fuzzy.xlsx"
+    rows = [
+        ["MİZAN", " ", " ", " ", " ", " ", " "],
+        ["TEST HOLDİNG A.Ş.", " ", " ", " ", " ", " ", " "],
+        ["Dönem :", "01/01/2026-31/12/2026", " ", " ", " ", " ", " "],
+        ["Tarih Aralığı :", "01/01/2026-31/10/2026", " ", " ", " ", " ", " "],
+        [None, None, None, None, None, None, None],
+        ["HESAP KODU", "HESAP ADI", " ", "BORÇ", "ALACAK", "BORÇ BAKİYESİ", "ALACAK BAKİYESİ"],
+        # Kasa 450k -> yeni 500k varsayılan eşiğin altında (uyarı vermemeli)
+        ["100.01", "MERKEZ KASA", "TL", 450000, 0, 450000, None],
+        ["102.01", "BANKALAR", "TL", 2000000, 0, 2000000, None],
+        # Benzer Cari (>=90%): Yılmaz Nakliyat vs Yilmaz Nakliyat A.S. (yazım farkı)
+        ["120.01.001", "YILMAZ NAKLİYAT LOJİSTİK A.Ş.", "TL", 150000, 0, 150000, None],
+        ["320.01.099", "YILMAZ NAKLİYAT LOJISTK A.Ş.", "TL", 0, 80000, None, 80000],
+        # Sadece soyad ortak (Meriç Çiçek vs Ömer Çiçek) -> eşleşmemeli
+        ["196.01.001", "Meriç Çiçek", "TL", 0, 5000, None, 5000],
+        ["320.01.088", "ÖMER ÇİÇEK", "TL", 0, 20000, None, 20000],
+        # Ortaklar Cari: 131+231 = 500k, 331+431 = 2.0M -> mahsup sonrası 1.5M > 3x(300k)=900k
+        ["131.01.001", "ORTAK AHMET BEY", "TL", 300000, 0, 300000, None],
+        ["231.01.001", "ORTAK AHMET BEY UZUN VADE", "TL", 200000, 0, 200000, None],
+        ["331.01.001", "ORTAK AHMET BEY", "TL", 0, 1100000, None, 1100000],
+        ["431.01.001", "ORTAKLARA BORÇLAR UZUN VADE", "TL", 0, 900000, None, 900000],
+        ["500.01", "SERMAYE", "TL", 0, 300000, None, 300000],
+        ["600.01", "SATIŞLAR", "TL", 0, 1500000, None, 1500000],
+        ["622.01", "MALİYET", "TL", 805000, 0, 805000, None],
+    ]
+    pd.DataFrame(rows).to_excel(xlsx, index=False, header=False)
+
+    mizan = read_mizan(xlsx)
+    fin = compute_financials(mizan)
+    assert fin.ttk376 is not None
+    assert fin.ttk376.kayip_orani_yuzde == Decimal("0.00")
+
+    findings = run_ymm_checks(mizan)
+    cats = {f.kategori for f in findings}
+    assert "Kasa Adat Riski" not in cats
+    assert "Ortaklar Cari Mahsup" in cats
+    assert "Örtülü Sermaye Riski (KVK m.12)" in cats
+
+    kvk = [f for f in findings if f.kategori == "Örtülü Sermaye Riski (KVK m.12)"][0]
+    assert kvk.seviye == "KRITIK"
+    assert kvk.tutar == Decimal("600000.00")  # 1.5M net - 900k (3x 300k)
+
+    fuzzy = [f for f in findings if f.kategori == "Olası Cari Eşleşme (Onay Gerekli)"]
+    assert len(fuzzy) == 1
+    assert "YILMAZ NAKLİYAT" in fuzzy[0].aciklama
+    assert "Kullanıcı Onayı Gerekli" in fuzzy[0].aciklama
+    assert "Meriç" not in fuzzy[0].aciklama
+
+    # --yorum CLI testi (sahte Ollama yanıtıyla)
+    monkeypatch.setattr(
+        "mizan_analiz.cli.generate_llm_yorum",
+        lambda *_a, **_k: "1) KVK m.12 riski var.\n2) Yılmaz Nakliyat onayı gerekli.",
+    )
+    out_xlsx = tmp_path / "out_yorum.xlsx"
+    assert main([str(xlsx), "-o", str(out_xlsx), "--yorum"]) == 0
+    brief_md = (tmp_path / "YBB_202610_TEST_HOLDING_A_S_LLM_YMM_Ozet.md").read_text(
+        encoding="utf-8"
+    )
+    assert "Yerel LLM YMM Risk Yorumu (gemma4:e4b)" in brief_md
+    assert "KVK m.12 riski var" in brief_md
